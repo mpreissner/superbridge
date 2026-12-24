@@ -1,0 +1,12 @@
+# Material copied from real Ubiquiti devices. Never commit any of it.
+captures/
+vendor/
+*.pcap
+*.pcapng
+*.pem
+*.crt
+*.key
+*.cert
+service.js
+.env
+__pycache__/
