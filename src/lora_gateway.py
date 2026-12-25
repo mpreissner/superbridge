@@ -98,6 +98,7 @@ from nacl.public import PrivateKey
 
 import bridge_handshake
 import ha_link
+import ha_registry
 
 # === LoRa application-layer message codec, ground-truthed from service.js
 # module 70666 (encodeMessage/decodeMessage). Header is always
@@ -1213,6 +1214,8 @@ def main():
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
     threading.Thread(target=_announce_new_devices_loop, daemon=True).start()
+    # Protect's HA integration re-imports adopted sensors; disable those copies.
+    ha_registry.start(log)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
