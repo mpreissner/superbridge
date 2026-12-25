@@ -1,6 +1,6 @@
 # Spec: Proxmox LXC deploy script
 
-Status: draft for review · Target branch: `feature/lxc-deploy` → `dev`
+Status: implemented (see [Implementation notes](#implementation-notes)); untested on PVE · Target branch: `feature/lxc-deploy` → `dev`
 
 ## Goal
 
@@ -38,8 +38,10 @@ These must land before or with the script, or two installs on one network collid
    CONSOLE_IP=        # NVR / Protect console
    GATEWAY_IP=        # this CT's IP, advertised to Protect
    GATEWAY_MAC=       # locally administered (02:…), also set as the CT's net0 hwaddr
-   GATEWAY_GUID=      # uuid4, generated once
-   DEVICE_ID=         # superbridge-<8 hex>, generated once
+   GUID=              # uuid4, generated once
+   DEVICE_ID=         # uuid4, generated once
+   CONSOLE_PORT=7442
+   CONTROLLER_ID=     # console anonymous_device_id, read from the NVR
    HOSTNAME_TAG="USL Gateway"
    ANNOUNCE_INTERVAL=10
    ```
@@ -108,7 +110,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 | CT root password | random, shown once at the end | or the path to an SSH public key |
 
 - Then show a summary of every answer, with secrets shown as `••••`, and ask for confirmation before changing anything.
-- Unprivileged CT, `onboot=1`, `features: nesting=0`.
+- Unprivileged CT, `onboot=1`, `features: nesting=1` (the PVE default for unprivileged Debian 13; systemd in trixie needs it).
 - `net0 hwaddr` is set to the generated `GATEWAY_MAC`, so ARP and the announced MAC agree. Today they differ (`be:24:11:…` vs `02:00:00:53:42:f5`) and it works, but matching them is the realistic choice.
 
 ### 2b. New deploy: execution
@@ -118,7 +120,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 3. Push the bundle and run `install.sh --new` inside the CT.
    - Pass the answers through an env file that is pushed to `/root/.superbridge-install.env` (mode 600) and deleted on exit, **not** on the command line, so secrets never appear in `ps`, the shell trace or the log.
 4. `install.sh --new`:
-   1. `apt-get install -y python3 nodejs python3-cryptography python3-openssl python3-nacl python3-requests sshpass openssh-client`.
+   1. `apt-get install -y python3 nodejs openssl python3-cryptography python3-openssl python3-nacl python3-requests sshpass openssh-client iproute2 ca-certificates`.
    2. Copy the code to `/opt/superbridge/`, the units to `/etc/systemd/system/`, and write `VERSION`.
    3. Generate the identity: `GATEWAY_MAC` (02:xx random), `GATEWAY_GUID` (uuid4) and `DEVICE_ID`. Write `/etc/superbridge/superbridge.env` (mode 644, no secrets).
    4. Generate the TLS cert: `openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=USL Gateway" -days 3650`. That's 10 years rather than the current 1, so nobody hits a silent expiry.
@@ -136,7 +138,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 ### 3. Upgrade
 
 1. Read the installed version. Show `installed → new`, and warn on a downgrade.
-2. **Snapshot** with `pct snapshot <id> pre-superbridge-<new-version>` when the storage supports it. Otherwise, after warning, back up to `/opt/superbridge/backups/<ts>.tar.gz` (everything except `captures/` and `backups/`).
+2. **Snapshot** with `pct snapshot <id> pre-superbridge-<version, dots as _>-<YYYYmmddHHMM>` when the storage supports it. Otherwise, after warning, back up to `/opt/superbridge/backups/<ts>.tar.gz` (everything except `captures/` and `backups/`).
 3. Push the bundle, then run `install.sh --upgrade`:
    - replaces `*.py`, the units and `VERSION`;
    - **never touches** the identity, cert/key, `ha_config.json`, `state.json`, `entity_map.json`, `lora_sensors.json`, `test_sensors.json`, `ha_disabled_devices.json`, `captures/`, `kdf/` or `crypto_helper/`.
@@ -222,3 +224,31 @@ On a new deploy, failing the WS check alone is a warning, not a failure: the CT 
 2. **MAC.** New deploys set `net0 hwaddr = GATEWAY_MAC`. The legacy upgrade **leaves the existing CT's hwaddr alone**: changing an adopted gateway's MAC is risk with no proven benefit. Revisit if Protect ever objects to the mismatch.
 3. **Cert on upgrade.** Untested, so the upgrade keeps the existing cert. New deploys get 10 years. A separate, deliberate test will decide whether an adopted gateway can have its cert rotated.
 4. **No Ubiquiti-derived content in the repo.** `BRIDGE_HANDSHAKE_SALT` (`bridge_handshake.py`) and `MAGIC_I` (`ws_listener.py`) are extracted from `service.js` at install time along with the JS. They are written to `/opt/superbridge/protect_js.json`, and the code reads them from there. Both are already in git history, so the history must be rewritten before the repo goes public.
+
+## Implementation notes
+
+Where the build differs from the plan above, the build wins:
+
+- **Env names.** `GUID` (not `GATEWAY_GUID`); `DEVICE_ID` is a uuid4. `CONTROLLER_ID` and `CONSOLE_PORT` were added. Legacy installs used different IDs per service, so `<PREFIX>_DEVICE_ID` / `<PREFIX>_GUID` overrides exist (`ANNOUNCE`, `DISCOVERY`, `WS`, `HTTPS`); the migration writes them, new deploys don't. `src/sb_config.py` loads all of this.
+- **Wrappers are tracked.** `src/kdf/kdf_cli.js` and `src/crypto_helper/e_func.js` are our code and live in the repo. `extract_protect_js.js` writes only the `mod*.js` module bodies and `protect_js.json` (salt, magic, real module IDs, Protect version, `service.js` sha256). `.gitignore` covers all three.
+- **Locate order.** The `devices.bridges` anchor is tried first; the known IDs (`999558`, `552818`) are the fallback.
+- **Legacy upgrade needs the NVR password.** The live host has no `protect_js.json`, so its first upgrade must extract. The deploy script forces re-extraction whenever `protect_js.json` is missing.
+- **Root password** goes in through `chpasswd` on stdin after the CT starts, never `pct create --password`. A generated password is printed to the terminal only, never to the log.
+- **install.sh exit codes:** 0 ok, 1 error, 10 health failed, 11 only the console link is missing (a warning on new deploys). Health is reported through a `HEALTH_RC` variable so `set -e` and the ERR trap don't treat a failed check as a crash.
+- **install.sh modes:** `--new`, `--upgrade`, `--migrate-preview` (prints the env it would write, changes nothing), `--health`.
+- **Log sanitizer** is a perl filter on a dedicated fd that re-reads the secrets file whenever it changes (`name<TAB>value` lines, written the moment each secret is read), and keeps its last list if the file disappears during cleanup.
+- **Scan** reads its CT list on fd 6 and runs `pct exec` with `</dev/null`, so probes can't swallow the menu's input.
+
+### Verified so far
+
+- shellcheck clean on both scripts.
+- Extractor output byte-identical to the live host's modules (Protect 7.4.119); anchor path works with renamed IDs.
+- `install.sh --migrate-preview` on the live CT reproduces its identity exactly.
+- `install.sh --new` then `--upgrade` in a Debian 13 container with systemd and the NVR stubbed: packages, code, extraction, self-test, env, cert, `ha_config.json` (600), refusal of a second `--new`, and no secret in the output.
+- Sanitizer redacts listed secrets, Bearer headers, JWTs and PEM keys, and keeps IPs and MACs.
+
+### Not yet verified
+
+- `superbridge-deploy.sh` on a real PVE node (new deploy, remote-node upgrade, rollback).
+- The legacy upgrade of CT 192.168.1.20.
+- Adoption of a fresh deploy with a single `DEVICE_ID`/`GUID` for every service.

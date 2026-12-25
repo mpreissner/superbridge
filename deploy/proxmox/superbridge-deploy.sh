@@ -1,0 +1,670 @@
+#!/usr/bin/env bash
+# SuperBridge deploy for Proxmox VE. Run as root on a PVE node, from a checkout:
+#
+#   deploy/proxmox/superbridge-deploy.sh
+#
+# Scans the cluster for SuperBridge containers, then either upgrades one or
+# creates a new LXC and installs into it. Everything is logged, sanitized, to
+# /var/log/superbridge-deploy/ so the log can be attached to a bug report.
+#
+# Secrets (NVR password, HA token, CT root password) are read hidden, never put
+# on a command line, and redacted from the log.
+set -Eeuo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
+SB_VERSION="$(cat "$REPO/VERSION" 2>/dev/null || echo unknown)"
+LOG_DIR=/var/log/superbridge-deploy
+TS="$(date +%Y%m%d-%H%M%S)"
+LOG="$LOG_DIR/$TS.log"
+LOCAL_NODE="$(hostname -s)"
+
+# State used by the failure handler.
+MODE=""            # new | upgrade
+CTID=""
+TARGET_NODE="$LOCAL_NODE"
+CT_CREATED=0
+SNAPSHOT=""
+BACKUP_TGZ=""
+WORK="$(mktemp -d /tmp/superbridge-deploy.XXXXXX)"
+SECRETS_FILE="$WORK/secrets"
+LOG_STARTED=0
+: > "$SECRETS_FILE"
+
+# ------------------------------------------------------------------ logging
+
+# Reads stdin, writes it with every registered secret and secret-shaped string
+# redacted. Re-reads the secrets file whenever it changes, so a secret entered
+# mid-run is redacted from then on. Keeps the last good list if the file goes.
+# shellcheck disable=SC2016
+SANITIZER='
+use strict; use warnings;
+my $f = shift; my $sig = ""; my @s; my $pem = 0;
+$| = 1;
+while (my $l = <STDIN>) {
+    my @st = stat $f;
+    if (@st && "$st[7]:$st[9]" ne $sig) {
+        $sig = "$st[7]:$st[9]"; @s = ();
+        if (open my $fh, "<", $f) {
+            while (my $e = <$fh>) {
+                chomp $e; my ($n, $v) = split /\t/, $e, 2;
+                push @s, [$n, $v] if defined $v && length $v;
+            }
+            close $fh;
+        }
+        @s = sort { length($b->[1]) <=> length($a->[1]) } @s;
+    }
+    if ($pem) {
+        $pem = 0 if $l =~ /-----END [A-Z0-9 ]*KEY-----/;
+        next;
+    }
+    if ($l =~ /-----BEGIN [A-Z0-9 ]*KEY-----/) {
+        print "<redacted:pem-key>\n";
+        $pem = 1 unless $l =~ /-----END [A-Z0-9 ]*KEY-----/;
+        next;
+    }
+    for my $p (@s) { my $v = quotemeta $p->[1]; $l =~ s/$v/<redacted:$p->[0]>/g; }
+    $l =~ s/(Bearer\s+)\S+/$1<redacted>/gi;
+    $l =~ s/eyJ[\w-]+\.[\w-]+\.[\w-]+/<redacted:jwt>/g;
+    print $l;
+}'
+
+start_log() {
+    mkdir -p "$LOG_DIR"; chmod 700 "$LOG_DIR"
+    : > "$LOG"; chmod 600 "$LOG"
+    exec 3>&1 4>&2                                   # 3/4: the raw terminal
+    exec 5> >(perl -e "$SANITIZER" "$SECRETS_FILE" >>"$LOG")   # 5: log only
+    exec > >(tee /dev/fd/5) 2>&1                     # stdout/stderr: terminal + log
+    LOG_STARTED=1
+}
+
+say()     { printf '%s\n' "$*"; }
+logonly() { printf '%s %s\n' "$(date +%T)" "$*" >&5; }
+phase()   { say ""; say "== $* =="; logonly "phase: $*"; }
+warn()    { say "WARNING: $*"; }
+
+add_secret() {  # name value
+    [[ -n "$2" ]] || return 0
+    printf '%s\t%s\n' "$1" "$2" >> "$SECRETS_FILE"
+}
+
+# Run an external command, logging it and its exit code.
+run() {
+    logonly "+ $(printf '%q ' "$@")"
+    local rc=0
+    "$@" || rc=$?
+    logonly "  exit $rc"
+    return "$rc"
+}
+
+# ------------------------------------------------------------------ prompts
+
+ask() {  # var prompt default validator
+    local __v=$1 prompt=$2 def=${3:-} check=${4:-} ans
+    while :; do
+        read -r -p "$prompt${def:+ [$def]}: " ans </dev/tty 2>&4 || exit 1
+        ans=${ans:-$def}
+        if [[ -z $check ]] || $check "$ans"; then break; fi
+        say "  not valid: '$ans'"
+    done
+    printf -v "$__v" '%s' "$ans"
+    logonly "answer: $prompt = $ans"
+}
+
+ask_secret() {  # var name prompt [optional]
+    local __v=$1 name=$2 prompt=$3 optional=${4:-} ans
+    while :; do
+        read -r -s -p "$prompt: " ans </dev/tty 2>&4 || exit 1
+        printf '\n' >&4
+        [[ -n $ans || -n $optional ]] && break
+        say "  a value is required"
+    done
+    add_secret "$name" "$ans"
+    printf -v "$__v" '%s' "$ans"
+    logonly "answer: $prompt = ${ans:+<redacted:$name>}"
+}
+
+confirm() {  # prompt default(y|n)
+    local def=${2:-n} ans
+    read -r -p "$1 [$([[ $def == y ]] && echo Y/n || echo y/N)]: " ans </dev/tty 2>&4 || exit 1
+    ans=${ans:-$def}
+    logonly "answer: $1 = $ans"
+    [[ ${ans,,} == y* ]]
+}
+
+choose() {  # var prompt item...   (default: first item)
+    local __v=$1 prompt=$2; shift 2
+    local items=("$@") i ans
+    for i in "${!items[@]}"; do say "  $((i + 1))) ${items[$i]}"; done
+    while :; do
+        read -r -p "$prompt [1]: " ans </dev/tty 2>&4 || exit 1
+        ans=${ans:-1}
+        if [[ $ans =~ ^[0-9]+$ ]] && ((ans >= 1 && ans <= ${#items[@]})); then
+            ans=${items[$((ans - 1))]}; break
+        fi
+        for i in "${items[@]}"; do [[ $i == "$ans" ]] && break 2; done
+        say "  pick a number from the list"
+    done
+    printf -v "$__v" '%s' "$ans"
+    logonly "answer: $prompt = $ans"
+}
+
+valid_int()      { [[ $1 =~ ^[0-9]+$ ]] && (($1 > 0)); }
+valid_ip()       { [[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] &&
+                   ((BASH_REMATCH[1] < 256 && BASH_REMATCH[2] < 256 && BASH_REMATCH[3] < 256 && BASH_REMATCH[4] < 256)); }
+valid_cidr()     { [[ $1 == dhcp ]] || { [[ $1 =~ ^(.+)/([0-9]{1,2})$ ]] && valid_ip "${BASH_REMATCH[1]}" && ((BASH_REMATCH[2] <= 32)); }; }
+valid_ip_opt()   { [[ -z $1 ]] || valid_ip "$1"; }
+valid_vlan()     { [[ -z $1 ]] || { [[ $1 =~ ^[0-9]+$ ]] && (($1 >= 1 && $1 <= 4094)); }; }
+valid_hostname() { [[ $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; }
+valid_ctid()     { [[ $1 =~ ^[0-9]+$ ]] && (($1 >= 100)) && pvesh get /cluster/nextid --vmid "$1" >/dev/null 2>&1; }
+valid_rootmode() { [[ -z $1 || $1 == key || $1 == enter ]]; }
+valid_url_opt()  { [[ -z $1 || $1 =~ ^https?://[^[:space:]]+$ ]]; }
+
+# ------------------------------------------------------------------ node / CT helpers
+
+on_node() {  # run a command on TARGET_NODE (locally or over the cluster's root ssh)
+    if [[ $TARGET_NODE == "$LOCAL_NODE" ]]; then
+        "$@"
+    else
+        ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$TARGET_NODE" "$(printf '%q ' "$@")"
+    fi
+}
+
+ct_exec() { on_node pct exec "$CTID" -- "$@"; }
+
+ct_push() {  # local_file ct_path perms
+    if [[ $TARGET_NODE == "$LOCAL_NODE" ]]; then
+        run pct push "$CTID" "$1" "$2" --perms "$3"
+    else
+        local tmp="/tmp/superbridge-push.$$"
+        run scp -q -o BatchMode=yes "$1" "root@$TARGET_NODE:$tmp"
+        run on_node pct push "$CTID" "$tmp" "$2" --perms "$3"
+        on_node rm -f "$tmp"
+    fi
+}
+
+ct_status() { on_node pct status "$CTID" 2>/dev/null | awk '{print $2}'; }
+
+ct_ipv4() { ct_exec ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -1; }
+
+# ------------------------------------------------------------------ cleanup / failure
+
+cleanup() {
+    rm -rf "$WORK/answers" "$WORK/bundle.tgz"
+    # Let the log pipeline drain before the secrets list it relies on goes away.
+    if ((LOG_STARTED)); then
+        exec 1>&3 2>&4 5>&-
+        sleep 0.3
+    fi
+    rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+FAILING=0
+fail() {  # message
+    ((FAILING)) && exit 1
+    FAILING=1
+    trap - ERR
+    set +e
+    say ""
+    say "Deploy failed: $1"
+    if [[ $MODE == new && $CT_CREATED == 1 ]]; then
+        if confirm "Destroy the half-built container $CTID?" n; then
+            run pct stop "$CTID" >/dev/null 2>&1
+            run pct destroy "$CTID" --purge 1
+            say "Container $CTID destroyed."
+        else
+            say "Container $CTID kept. Re-run this script and choose Upgrade to finish the install."
+        fi
+    elif [[ $MODE == upgrade && ( -n $SNAPSHOT || -n $BACKUP_TGZ ) ]]; then
+        if confirm "Roll container $CTID back to its pre-upgrade state?" y; then
+            rollback
+        fi
+    fi
+    say ""
+    say "Send $LOG with your bug report (secrets are redacted; read it first if you like)."
+    exit 1
+}
+
+on_err() {
+    local rc=$1 line=$2 cmd=$3
+    logonly "ERR: line $line: $cmd (exit $rc)"
+    fail "line $line: $cmd (exit $rc)"
+}
+trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+trap 'fail "interrupted"' INT TERM
+
+rollback() {
+    if [[ -n $SNAPSHOT ]]; then
+        say "Rolling back to snapshot $SNAPSHOT"
+        [[ $(ct_status) == running ]] && run on_node pct stop "$CTID"
+        run on_node pct rollback "$CTID" "$SNAPSHOT" || { say "Rollback failed; snapshot $SNAPSHOT is still there."; return 1; }
+        [[ $(ct_status) == running ]] || run on_node pct start "$CTID"
+        say "Rolled back. The snapshot is kept; delete it with: pct delsnapshot $CTID $SNAPSHOT"
+    elif [[ -n $BACKUP_TGZ ]]; then
+        say "Restoring $BACKUP_TGZ inside the container"
+        run ct_exec bash -c "tar -xzf '$BACKUP_TGZ' -C / && systemctl daemon-reload && systemctl restart 'superbridge-*'" \
+            || { say "Restore failed; the backup is still at $BACKUP_TGZ in the container."; return 1; }
+        say "Restored."
+    fi
+}
+
+# ------------------------------------------------------------------ preflight
+
+preflight() {
+    [[ $EUID -eq 0 ]] || { echo "Run as root." >&2; exit 1; }
+    if ! { command -v pveversion && command -v pct && command -v pvesh; } >/dev/null; then echo "This must run on a Proxmox VE node (pveversion/pct/pvesh not found)." >&2; exit 1; fi
+    ((BASH_VERSINFO[0] >= 5)) || { echo "bash 5 or newer required." >&2; exit 1; }
+    [[ -f $REPO/deploy/install.sh && -f $REPO/src/lora_gateway.py ]] \
+        || { echo "Run this from a SuperBridge checkout (deploy/proxmox/superbridge-deploy.sh)." >&2; exit 1; }
+
+    start_log
+    say "SuperBridge deploy $SB_VERSION"
+    say "Log: $LOG"
+    logonly "script version: $SB_VERSION"
+    logonly "git commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo none)$(git -C "$REPO" diff --quiet 2>/dev/null || echo ' (modified)')"
+    logonly "pve: $(pveversion 2>/dev/null)"
+    logonly "node: $LOCAL_NODE"
+    logonly "cluster: $(pvecm status 2>/dev/null | awk -F': *' '/^Name:/{print $2; exit}' || true)"
+}
+
+# ------------------------------------------------------------------ scan
+
+FOUND=()   # "ctid|node|name|status|ip|version"
+
+scan() {
+    phase "Scanning the cluster for SuperBridge containers"
+    local list line vmid node name status tags kind ip ver
+    list=$(pvesh get /cluster/resources --type vm --output-format json | perl -MJSON::PP -0777 -ne '
+        for (@{decode_json($_)}) {
+            next unless ($_->{type} // "") eq "lxc";
+            print join("\t", $_->{vmid}, $_->{node}, $_->{name} // "", $_->{status} // "", $_->{tags} // ""), "\n";
+        }')
+    # fd 6, not stdin: pct exec and ssh inside the loop would swallow the list.
+    while IFS=$'\t' read -r -u 6 vmid node name status tags; do
+        [[ -n $vmid ]] || continue
+        kind=""
+        if [[ ";${tags//[, ]/;};" == *";superbridge;"* ]]; then
+            kind=tagged
+        elif [[ $node == "$LOCAL_NODE" && $status == running ]] &&
+             timeout 10 pct exec "$vmid" -- test -f /opt/superbridge/lora_gateway.py </dev/null 2>/dev/null; then
+            kind=legacy
+        fi
+        [[ -n $kind ]] || continue
+        ip="-"; ver="-"
+        if [[ $status == running ]]; then
+            TARGET_NODE=$node CTID=$vmid
+            ip=$(ct_ipv4 || true); ip=${ip:--}
+            ver=$(ct_exec cat /opt/superbridge/VERSION 2>/dev/null || true)
+            [[ -n $ver ]] || ver=$( [[ $kind == legacy ]] && echo legacy || echo "not installed")
+        fi
+        FOUND+=("$vmid|$node|$name|$status|$ip|$ver")
+    done 6<<<"$list"
+    TARGET_NODE=$LOCAL_NODE CTID=""
+
+    if ((${#FOUND[@]} == 0)); then
+        say "No SuperBridge containers found."
+    else
+        printf '  %-4s %-7s %-12s %-16s %-9s %-15s %s\n' "#" CTID NODE NAME STATUS IP VERSION
+        local i f
+        for i in "${!FOUND[@]}"; do
+            IFS='|' read -r vmid node name status ip ver <<<"${FOUND[$i]}"
+            printf '  %-4s %-7s %-12s %-16s %-9s %-15s %s\n' "$((i + 1))" "$vmid" "$node" "$name" "$status" "$ip" "$ver"
+        done
+    fi
+}
+
+menu() {
+    local opts=() f vmid node
+    for f in "${FOUND[@]}"; do
+        IFS='|' read -r vmid node _ <<<"$f"
+        opts+=("Upgrade CT $vmid on $node")
+    done
+    opts+=("New deploy" "Quit")
+    say ""
+    local pick
+    choose pick "Choose" "${opts[@]}"
+    case $pick in
+        "New deploy") MODE=new ;;
+        Quit) say "Nothing changed."; exit 0 ;;
+        *) MODE=upgrade; CTID=$(awk '{print $3}' <<<"$pick"); TARGET_NODE=$(awk '{print $5}' <<<"$pick") ;;
+    esac
+    logonly "mode: $MODE${CTID:+ ct=$CTID node=$TARGET_NODE}"
+}
+
+# ------------------------------------------------------------------ bundle / install
+
+make_bundle() {
+    run tar -C "$REPO" -czf "$WORK/bundle.tgz" \
+        --exclude='__pycache__' --exclude='*.pyc' --exclude='*.log' \
+        --exclude='src/kdf/mod*.js' --exclude='src/crypto_helper/mod*.js' \
+        --exclude='*.pem' --exclude='*.key' --exclude='protect_js.json' \
+        VERSION src deploy
+}
+
+push_bundle() {
+    make_bundle
+    ct_push "$WORK/bundle.tgz" /root/superbridge-bundle.tgz 600
+    run ct_exec bash -c 'rm -rf /root/superbridge-bundle && mkdir -p /root/superbridge-bundle &&
+        tar -xzf /root/superbridge-bundle.tgz -C /root/superbridge-bundle && rm -f /root/superbridge-bundle.tgz'
+}
+
+write_answers() {  # KEY=VALUE ... ; pushed mode 600, deleted by install.sh on exit
+    local kv
+    : > "$WORK/answers"
+    for kv in "$@"; do
+        if [[ -n ${kv#*=} ]]; then printf '%s=%q\n' "${kv%%=*}" "${kv#*=}" >> "$WORK/answers"; fi
+    done
+    ct_push "$WORK/answers" /root/.superbridge-install.env 600
+    rm -f "$WORK/answers"
+    logonly "answers pushed: $(printf '%s ' "${@%%=*}")"
+}
+
+run_install() {  # mode ; returns install.sh's exit code
+    local rc=0
+    say "Running install.sh $1 inside CT $CTID (output follows)"
+    logonly "+ pct exec $CTID -- bash /root/superbridge-bundle/deploy/install.sh $1"
+    ct_exec bash /root/superbridge-bundle/deploy/install.sh "$1" || rc=$?
+    logonly "  exit $rc"
+    ct_exec rm -rf /root/superbridge-bundle /root/.superbridge-install.env || true
+    return "$rc"
+}
+
+nvr_reachable() {  # ip -> checks TCP 22 and 7442 from inside the CT
+    local ok=0 port
+    for port in 22 7442; do
+        if ct_exec timeout 4 bash -c "</dev/tcp/$1/$port" 2>/dev/null; then
+            say "  ✓ NVR $1:$port reachable from the CT"
+        else
+            say "  ✗ NVR $1:$port not reachable from the CT"; ok=1
+        fi
+    done
+    return "$ok"
+}
+
+# ------------------------------------------------------------------ new deploy
+
+random_mac() { printf '02:%s\n' "$(od -An -N5 -tx1 /dev/urandom | tr -s ' \n' ':' | sed 's/^://; s/:$//')"; }
+
+new_prompts() {
+    phase "New deploy: settings"
+    ask CTID "Container ID" "$(pvesh get /cluster/nextid)" valid_ctid
+    ask CT_HOSTNAME "Hostname" "superbridge" valid_hostname
+
+    local storages
+    mapfile -t storages < <(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
+    ((${#storages[@]})) || fail "no active storage with 'rootdir' content"
+    say "Root disk storage:"; choose ROOT_STORAGE "Storage" "${storages[@]}"
+    ask DISK_GB "Disk size (GB)" 4 valid_int
+    ask CORES "CPU cores" 1 valid_int
+    ask MEMORY_MB "Memory (MB)" 512 valid_int
+
+    mapfile -t storages < <(pvesm status --content vztmpl 2>/dev/null | awk 'NR>1 && $3=="active" {print $1}')
+    ((${#storages[@]})) || fail "no active storage with 'vztmpl' content for the template"
+    say "Template storage:"; choose TEMPLATE_STORAGE "Storage" "${storages[@]}"
+
+    local bridges vnets
+    mapfile -t bridges < <(ip -br link show type bridge | awk '{print $1}')
+    mapfile -t vnets < <(pvesh get /cluster/sdn/vnets --output-format json 2>/dev/null |
+        perl -MJSON::PP -0777 -ne 'print "$_->{vnet}\n" for @{decode_json($_)}' 2>/dev/null || true)
+    local all=("${bridges[@]}") v
+    for v in "${vnets[@]}"; do [[ " ${bridges[*]} " == *" $v "* ]] || all+=("$v"); done
+    ((${#all[@]})) || fail "no Linux bridges found"
+    say "Network bridge (SDN vnets included):"; choose BRIDGE "Bridge" "${all[@]}"
+    IS_VNET=0; for v in "${vnets[@]}"; do [[ $v == "$BRIDGE" ]] && IS_VNET=1; done
+    VLAN=""
+    if ((IS_VNET)); then
+        say "  $BRIDGE is an SDN vnet; it carries its own VLAN tag."
+    else
+        ask VLAN "VLAN tag (blank for none)" "" valid_vlan
+    fi
+
+    say "Protect is told this container's IP, so a static address (or a DHCP reservation) is needed."
+    ask CT_IP "IPv4 address in CIDR form, or 'dhcp'" "" valid_cidr
+    CT_GW=""
+    [[ $CT_IP == dhcp ]] || ask CT_GW "Gateway" "" valid_ip
+    [[ $CT_IP == dhcp ]] && warn "with DHCP, make a reservation for this container's MAC or the Protect link breaks when the lease changes"
+    ask DNS "DNS server (blank = same as this host)" "" valid_ip_opt
+
+    say ""
+    say "The installer logs in to the NVR over SSH once, to copy the Protect JavaScript"
+    say "the handshake needs. It stays inside the container."
+    ask NVR_IP "NVR / Protect console IP" "" valid_ip
+    ask NVR_USER "NVR SSH user" root
+    ask_secret NVR_PASS nvr_ssh_password "NVR SSH password"
+
+    say ""
+    ask HA_URL "Home Assistant URL, e.g. http://192.168.1.10:8123 (blank = set later in the admin UI)" "" valid_url_opt
+    HA_TOKEN=""
+    [[ -n $HA_URL ]] && ask_secret HA_TOKEN ha_token "Home Assistant long-lived access token"
+
+    say ""
+    local root
+    ask root "CT root password: blank = generate one, 'key' = use an SSH public key file, 'enter' = type one" "" valid_rootmode
+    CT_ROOT_PW=""; SSH_KEY_FILE=""; ROOT_PW_GENERATED=0
+    case $root in
+        key)   ask SSH_KEY_FILE "Path to the public key file" "/root/.ssh/id_ed25519.pub" 'test -f' ;;
+        enter) ask_secret CT_ROOT_PW ct_root_password "CT root password" ;;
+        *)     CT_ROOT_PW=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20); add_secret ct_root_password "$CT_ROOT_PW"; ROOT_PW_GENERATED=1 ;;
+    esac
+
+    GATEWAY_MAC=$(random_mac)
+    logonly "generated GATEWAY_MAC=$GATEWAY_MAC"
+}
+
+new_summary() {
+    phase "Summary"
+    say "  Container     $CTID ($CT_HOSTNAME) on $LOCAL_NODE"
+    say "  Resources     ${DISK_GB} GB on $ROOT_STORAGE, $CORES core(s), $MEMORY_MB MB"
+    say "  Network       $BRIDGE${VLAN:+ vlan $VLAN}, $CT_IP${CT_GW:+ gw $CT_GW}${DNS:+ dns $DNS}"
+    say "  MAC           $GATEWAY_MAC (also the gateway MAC Protect sees)"
+    say "  NVR           $NVR_USER@$NVR_IP, password ••••"
+    say "  Home Asst.    ${HA_URL:-(set later)}${HA_TOKEN:+, token ••••}"
+    say "  Root access   $([[ -n $SSH_KEY_FILE ]] && echo "key $SSH_KEY_FILE" || echo "password ••••")"
+    confirm "Create the container and install SuperBridge?" y || { say "Nothing changed."; exit 0; }
+}
+
+ensure_template() {
+    local tmpl
+    tmpl=$(pveam list "$TEMPLATE_STORAGE" 2>/dev/null | awk '/debian-13-standard/ {print $1}' | sort -V | tail -1)
+    if [[ -z $tmpl ]]; then
+        say "No Debian 13 template on $TEMPLATE_STORAGE."
+        run pveam update >/dev/null
+        local name
+        name=$(pveam available --section system | awk '/debian-13-standard/ {print $2}' | sort -V | tail -1)
+        [[ -n $name ]] || fail "no debian-13-standard template offered by pveam"
+        confirm "Download $name to $TEMPLATE_STORAGE?" y || fail "a Debian 13 template is required"
+        run pveam download "$TEMPLATE_STORAGE" "$name"
+        tmpl="$TEMPLATE_STORAGE:vztmpl/$name"
+    fi
+    TEMPLATE=$tmpl
+    logonly "template: $TEMPLATE"
+}
+
+do_new() {
+    new_prompts
+    new_summary
+    local newlog="$LOG_DIR/$TS-$CTID.log"
+    mv "$LOG" "$newlog"; LOG=$newlog
+
+    phase "Creating container $CTID"
+    ensure_template
+    local net="name=eth0,bridge=$BRIDGE,hwaddr=$GATEWAY_MAC,firewall=0"
+    if [[ $CT_IP == dhcp ]]; then net+=",ip=dhcp"; else net+=",ip=$CT_IP,gw=$CT_GW"; fi
+    [[ -n $VLAN ]] && net+=",tag=$VLAN"
+    local args=(create "$CTID" "$TEMPLATE" --hostname "$CT_HOSTNAME" --rootfs "$ROOT_STORAGE:$DISK_GB"
+                --cores "$CORES" --memory "$MEMORY_MB" --swap 512 --unprivileged 1 --features nesting=1
+                --onboot 1 --tags superbridge --net0 "$net"
+                --description "SuperBridge $SB_VERSION, deployed $(date +%F) by superbridge-deploy.sh")
+    [[ -n $DNS ]] && args+=(--nameserver "$DNS")
+    [[ -n $SSH_KEY_FILE ]] && args+=(--ssh-public-keys "$SSH_KEY_FILE")
+    run pct "${args[@]}"
+    CT_CREATED=1
+    run pct start "$CTID"
+
+    say "Waiting for the network"
+    local deadline=$((SECONDS + 60)) ip=""
+    while ((SECONDS < deadline)); do
+        ip=$(ct_ipv4 || true)
+        [[ -n $ip ]] && break
+        sleep 2
+    done
+    [[ -n $ip ]] || fail "container got no IPv4 address within 60 s"
+    say "  container IP $ip"
+    GATEWAY_IP=$ip
+
+    if [[ -n $CT_ROOT_PW ]]; then
+        printf 'root:%s\n' "$CT_ROOT_PW" | pct exec "$CTID" -- chpasswd || fail "could not set the root password"
+        logonly "root password set"
+    fi
+
+    while ! nvr_reachable "$NVR_IP"; do
+        if confirm "Re-enter the NVR IP?" y; then
+            ask NVR_IP "NVR / Protect console IP" "$NVR_IP" valid_ip
+        elif confirm "Continue anyway?" n; then
+            break
+        else
+            fail "NVR not reachable from the container"
+        fi
+    done
+
+    phase "Installing SuperBridge"
+    logonly "pct config:"; pct config "$CTID" | sed 's/^/    /' >&5
+    push_bundle
+    write_answers "CONSOLE_IP=$NVR_IP" "NVR_SSH_USER=$NVR_USER" "NVR_SSH_PASSWORD=$NVR_PASS" \
+                  "GATEWAY_IP=$GATEWAY_IP" "GATEWAY_MAC=$GATEWAY_MAC" "HA_URL=$HA_URL" "HA_TOKEN=$HA_TOKEN"
+    local rc=0
+    run_install --new || rc=$?
+    case $rc in
+        0)  RESULT="installed; health check passed" ;;
+        11) RESULT="installed; not yet connected to Protect (check that $NVR_IP:7442 is reachable)" ;;
+        10) fail "installed, but the health check failed (see above)" ;;
+        *)  fail "install.sh exited $rc" ;;
+    esac
+
+    phase "Done"
+    say "  Result        $RESULT"
+    say "  Container     $CTID ($CT_HOSTNAME), IP $GATEWAY_IP"
+    say "  Admin UI      http://$GATEWAY_IP:8099"
+    say "  Next          In Protect > Devices, adopt \"USL Gateway\"."
+    if ((ROOT_PW_GENERATED)); then
+        # Terminal only (fd 3): the generated password never reaches the log.
+        printf '  Root password %s   (shown once; console login, or pct enter %s)\n' "$CT_ROOT_PW" "$CTID" >&3
+        logonly "root password shown on the terminal only"
+    fi
+    say "  Log           $LOG"
+}
+
+# ------------------------------------------------------------------ upgrade
+
+do_upgrade() {
+    local newlog="$LOG_DIR/$TS-$CTID.log"
+    mv "$LOG" "$newlog"; LOG=$newlog
+    phase "Upgrade CT $CTID on $TARGET_NODE"
+
+    if [[ $TARGET_NODE != "$LOCAL_NODE" ]]; then
+        ssh -o BatchMode=yes -o ConnectTimeout=5 "root@$TARGET_NODE" true 2>/dev/null \
+            || { say "Cannot reach $TARGET_NODE over the cluster's root SSH. Run this script on $TARGET_NODE instead."; exit 1; }
+    fi
+    if [[ $(ct_status) != running ]]; then
+        confirm "CT $CTID is stopped. Start it?" y || { say "Nothing changed."; exit 0; }
+        run on_node pct start "$CTID"; sleep 5
+    fi
+
+    local installed legacy=0
+    installed=$(ct_exec cat /opt/superbridge/VERSION 2>/dev/null || true)
+    ct_exec test -f /etc/superbridge/superbridge.env || legacy=1
+    ((legacy)) && installed=${installed:-legacy}
+    say "  installed ${installed:-unknown} -> new $SB_VERSION$( ((legacy)) && echo '  (legacy install: identity will be migrated)')"
+    if [[ $installed =~ ^[0-9] && $installed != "$SB_VERSION" &&
+          $(printf '%s\n%s\n' "$installed" "$SB_VERSION" | sort -V | tail -1) == "$installed" ]]; then
+        warn "this is a downgrade"
+        confirm "Downgrade anyway?" n || { say "Nothing changed."; exit 0; }
+    fi
+    logonly "pct config:"; on_node pct config "$CTID" | sed 's/^/    /' >&5
+
+    # Everything that needs an answer is asked before anything changes.
+    push_bundle
+    local migration_ok=""
+    if ((legacy)); then
+        say ""
+        say "This container was built by hand. Its identity (what Protect adopted) will be"
+        say "moved into /etc/superbridge/superbridge.env unchanged:"
+        ct_exec bash /root/superbridge-bundle/deploy/install.sh --migrate-preview | sed 's/^/    /'
+        confirm "Are these values right? Protect keeps the adoption only if they are" n \
+            || { ct_exec rm -rf /root/superbridge-bundle; say "Nothing changed."; exit 0; }
+        migration_ok=1
+    fi
+
+    local reextract=no console
+    console=$(ct_exec sed -n 's/^CONSOLE_IP=//p' /etc/superbridge/superbridge.env 2>/dev/null || true)
+    [[ -n $console ]] || console=$(ct_exec bash /root/superbridge-bundle/deploy/install.sh --migrate-preview 2>/dev/null |
+        sed -n 's/^CONSOLE_IP=//p' || true)
+    if ! ct_exec test -f /opt/superbridge/protect_js.json; then
+        say "The Protect JavaScript has to be (re-)extracted from the NVR ($console)."
+        reextract=yes
+    elif confirm "Re-extract the Protect JavaScript from the NVR (after a Protect update)?" n; then
+        reextract=yes
+    fi
+    NVR_USER=root; NVR_PASS=""
+    if [[ $reextract == yes ]]; then
+        ask NVR_USER "NVR SSH user" root
+        ask_secret NVR_PASS nvr_ssh_password "NVR SSH password for $console"
+    fi
+
+    HA_URL=""; HA_TOKEN=""
+    if confirm "Change the Home Assistant URL/token?" n; then
+        ask HA_URL "Home Assistant URL" "" valid_url_opt
+        [[ -n $HA_URL ]] && ask_secret HA_TOKEN ha_token "Home Assistant long-lived access token"
+    fi
+
+    phase "Backup"
+    local snap
+    snap="pre-superbridge-${SB_VERSION//[^a-zA-Z0-9]/_}-$(date +%Y%m%d%H%M)"
+    if run on_node pct snapshot "$CTID" "$snap" --description "before SuperBridge $SB_VERSION upgrade"; then
+        SNAPSHOT=$snap
+        say "  snapshot $SNAPSHOT"
+    else
+        warn "snapshot not possible on this container's storage"
+        confirm "Back up /opt/superbridge inside the container instead and continue?" y || { say "Nothing changed."; exit 0; }
+        BACKUP_TGZ="/opt/superbridge/backups/$TS.tar.gz"
+        run ct_exec bash -c "mkdir -p /opt/superbridge/backups && tar -czf '$BACKUP_TGZ' -C / \
+            --exclude=opt/superbridge/captures --exclude=opt/superbridge/backups \
+            opt/superbridge \$(cd / && ls -d etc/superbridge etc/default/superbridge-announce etc/systemd/system/superbridge-*.service 2>/dev/null)"
+        say "  backup $BACKUP_TGZ"
+    fi
+
+    phase "Installing SuperBridge $SB_VERSION"
+    write_answers "NVR_SSH_USER=$NVR_USER" "NVR_SSH_PASSWORD=$NVR_PASS" "REEXTRACT=$reextract" \
+                  "MIGRATION_CONFIRMED=$migration_ok" "HA_URL=$HA_URL" "HA_TOKEN=$HA_TOKEN"
+    local rc=0
+    run_install --upgrade || rc=$?
+    if ((rc != 0)); then
+        if ((rc == 10)); then fail "upgraded, but the health check failed (see above)"; fi
+        fail "install.sh exited $rc"
+    fi
+
+    phase "Cleanup"
+    local leftovers
+    leftovers=$(ct_exec bash -c 'cd /opt/superbridge && ls -d bak *.bak-* 2>/dev/null | wc -l' || echo 0)
+    if ((leftovers > 0)) && confirm "Remove $leftovers hand-deploy leftover(s) (bak/, *.bak-*) from /opt/superbridge?" n; then
+        run ct_exec bash -c 'cd /opt/superbridge && rm -rf bak ./*.bak-*'
+    fi
+    if ((legacy)) && ct_exec test -f /etc/default/superbridge-announce; then
+        say "  /etc/default/superbridge-announce is no longer used (kept for reference)."
+    fi
+
+    phase "Done"
+    say "  Result        upgraded to $SB_VERSION; health check passed"
+    [[ -n $SNAPSHOT ]] && say "  Snapshot      $SNAPSHOT (delete when happy: pct delsnapshot $CTID $SNAPSHOT)"
+    [[ -n $BACKUP_TGZ ]] && say "  Backup        $BACKUP_TGZ inside the container"
+    say "  Log           $LOG"
+}
+
+# ------------------------------------------------------------------ main
+
+preflight
+scan
+menu
+if [[ $MODE == new ]]; then do_new; else do_upgrade; fi

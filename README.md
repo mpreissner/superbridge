@@ -22,13 +22,53 @@ Status: research. Nothing here has been verified against gateway hardware.
 | `superbridge-lora` | `lora_gateway.py` | ucp4 LoRa bridge server (8571), HA-linked sensors, control API on 127.0.0.1:8572 |
 | `superbridge-admin` | `admin_server.py` | admin web UI: HA entities to SuperBridge devices |
 | `superbridge-ws-listener` | `ws_listener.py 8381` | bridge-v2 RPC listener (TLS 8381) |
-| `superbridge-announce` | `announce.py` | discovery broadcast to the console every 10 s; site values in `/etc/default/superbridge-announce` (see `deploy/superbridge-announce.env.example`) |
+| `superbridge-announce` | `announce.py` | discovery broadcast to the console every 10 s |
 
 The gateway dials out to the console on 7442; nothing listens on 7442 locally.
 
-**Not in this repo:** `lora_gateway.py` (via `bridge_handshake.py`) needs
-`/opt/superbridge/kdf/`, and `ws_listener.py` needs `/opt/superbridge/crypto_helper/`.
-Both hold JavaScript extracted from your own Protect install and must never be committed.
+Every unit reads the site identity (console IP, gateway IP/MAC, device ID,
+GUID) from `/etc/superbridge/superbridge.env`; see `deploy/superbridge.env.example`.
+
+**Not in this repo:** the handshake needs two webpack modules from Protect's
+`service.js`, plus two constants from it. `install.sh` copies `service.js` from
+your own NVR at install time and writes `/opt/superbridge/kdf/mod*.js`,
+`/opt/superbridge/crypto_helper/mod*.js` and `/opt/superbridge/protect_js.json`.
+They must never be committed. `kdf/kdf_cli.js` and `crypto_helper/e_func.js`
+are our own wrappers and are tracked.
+
+## Deploy (Proxmox LXC)
+
+On a Proxmox VE node, as root, from a checkout of this repo:
+
+```sh
+deploy/proxmox/superbridge-deploy.sh
+```
+
+The script:
+
+1. Scans the cluster for existing SuperBridge containers (tagged `superbridge`,
+   or hand-built ones on this node) and offers to upgrade one or deploy new.
+2. For a new deploy, asks for the CT settings (bridge, VLAN, IP), the NVR IP and
+   SSH login, and optionally a Home Assistant URL and token. Nothing changes
+   until you confirm the summary.
+3. Creates a Debian 13 container, then runs `deploy/install.sh` inside it. That
+   installs packages, pulls the Protect JavaScript from your NVR over SSH,
+   generates the gateway identity and TLS cert, starts the services and runs a
+   health check.
+4. Ends with the container IP, the admin UI (`http://<ip>:8099`) and the next
+   step: in Protect → Devices, adopt **USL Gateway**.
+
+Upgrades snapshot the container first (or tar a backup when the storage can't
+snapshot), keep the identity, cert, HA link, sensor state and Protect JS, and
+offer a rollback if the health check fails.
+
+**Logs** go to `/var/log/superbridge-deploy/<timestamp>-<ctid>.log` on the node
+(mode 600). Passwords and tokens are redacted; IPs, MACs and CT IDs are kept.
+Read it, then send it with any bug report.
+
+Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
+container, to copy `service.js`), and a static IP or DHCP reservation for the
+container, since Protect is told its address.
 
 ## Plan
 

@@ -4,10 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+EnvironmentFile=/etc/superbridge/superbridge.env
 Type=simple
-EnvironmentFile=/etc/default/superbridge-announce
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/usr/bin/python3 /opt/superbridge/announce.py ${CONSOLE_IP} 10001 ${GATEWAY_IP} ${GATEWAY_MAC} ${HOSTNAME_TAG} ${DEVICE_ID} ${GUID}
+ExecStart=/usr/bin/python3 /opt/superbridge/announce.py
 Restart=always
 RestartSec=2
 WorkingDirectory=/opt/superbridge

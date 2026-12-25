@@ -1,86 +1,34 @@
-"""Bridge-side (server-side) reconstruction of the SuperLink/Thread-bridge
-adoption handshake, built directly from service.js module 758383's real
-`C` handshake function (invoked from openTbrBridgeSession) and module
-322508's crypto constants, both ground-truthed 2026-12-25 via grep/dd
-extraction of the live NVR's service.js.
-
-**This supersedes the previous (2026-12-24) reconstruction based on module
-719902 / class A, which used action names `authKeys`/`authSecret` and a
-sequence-index secretbox nonce S(i)/S(i+1). Live wire capture against the
-real NVR proved those action names wrong for this bridge/port: the NVR
-actually sends `keyExchange` then `authorize`, which matches module
-758383's (tbrBridge / "thread" logger) naming and, per that module's own
-source, uses two *static* 24-byte secretbox nonces, not a counter.**
+"""Bridge-side (server-side) SuperLink/Thread-bridge adoption handshake.
 
 Controller (NVR) is the WS client; we (the bridge) are the WS server on
 :8571. The controller drives the sequence with three RPCs, in order:
 
-  1. bridgeInfoGet {}            -> bridge replies {id: <our own id>, isReady: true}
-  2. keyExchange {key: hex(C_pub)} -> bridge replies {key: hex(B_pub)}
-  3. authorize {clientID: nvr.anonymousDeviceId, secret: base64(...)}
-                                  -> bridge replies {secret: base64(...)}
+  1. bridgeInfoGet {}              -> we reply {id: <our bridge id>, isReady: true}
+  2. keyExchange {key: hex(C_pub)} -> we reply {key: hex(B_pub)}
+  3. authorize {clientID: <NVR anonymous device id>, secret: base64(...)}
+                                   -> we reply {secret: base64(...)}
 
-Real JS, module 758383's `C` (the controller/client side of the handshake):
+How the shared secret is derived (our description, from observing the
+protocol):
 
-    C = async (e, t, r, o) => {
-      const c = await D(e);                              // bridgeInfoGet -> {id, isReady?}
-      const d = randomBytes(scalarLength);                // controller's ephemeral scalar
-      const p = scalarMult.base(d);                       // controller's ephemeral pubkey
-      const m = await w(e, "keyExchange", {key: hex(p)});
-      const f = T(m);                                     // validate tbrKeyExchangeResponse
-      const h = Buffer.from(f.data.key, "hex");            // BRIDGE's ephemeral pubkey
-      const v = (c.id + t.anonymousDeviceId).replace(/-/g, "");
-      const y = kdf(Buffer.from(v, "hex"), BRIDGE_HANDSHAKE_SALT, 1);
-      const E = blake2bInit(32);
-      blake2bUpdate(E, scalarMult(d, h));                  // ECDH shared point
-      blake2bUpdate(E, p);                                 // controller pubkey
-      blake2bUpdate(E, h);                                 // bridge pubkey
-      blake2bUpdate(E, y);
-      const S = blake2bFinal(E);                           // derived shared secret (32 bytes)
-      const _ = sha256(DER-of(r));                         // r = controller's own mTLS client cert (PEM)
-      const I = secretbox(_, BRIDGE_HANDSHAKE_NONCE, S);
-      const authResp = A(await w(e, "authorize", {
-        clientID: t.anonymousDeviceId ?? "",
-        secret: base64(I),
-      }));
-      verifyBridgeAuthorizeSecret(authResp.data.secret, BRIDGE_AUTHORIZE_RESPONSE_NONCE, S, o);
-      // o = DER of the BRIDGE's TLS server cert, as seen by the controller
-      // during this WS connection's TLS upgrade (getBridgePeerCertDer).
-      return c;
-    }
+  - Each side has an ephemeral X25519 keypair; the public halves are swapped
+    in keyExchange.
+  - A KDF value is computed from hex((bridge id + NVR anonymous device id)
+    with dashes removed), using a 64-byte handshake salt and 1 iteration.
+  - The session key is blake2b-256 over, in this exact order: the ECDH shared
+    point, the controller pubkey, the bridge pubkey, the KDF value.
+  - authorize.secret is secretbox(sha256(DER of the controller's TLS client
+    cert), HANDSHAKE_NONCE, key). We verify it against the client cert the
+    NVR presented to us, which needs CERT_OPTIONAL on our TLS server.
+  - Our reply is secretbox(sha256(DER of our TLS server cert),
+    next_nonce(HANDSHAKE_NONCE), key). next_nonce increments bytes 16..23 as
+    a big-endian uint64.
 
-module 322508 (devices.bridges crypto constants), verbatim constants:
-
-    BRIDGE_HANDSHAKE_SALT = 64 raw bytes (see below)
-    BRIDGE_HANDSHAKE_NONCE = 24 bytes: 20 zero bytes + [85,66,78,85] ("UBNU")
-    nextBridgeHandshakeNonce(nonce) = nonce with its last-8-bytes-as-BE-uint64
-                                       incremented by 1 (operates on bytes 16..23)
-    BRIDGE_AUTHORIZE_RESPONSE_NONCE = nextBridgeHandshakeNonce(BRIDGE_HANDSHAKE_NONCE)
-
-    verifyBridgeAuthorizeSecret(secretB64, nonce, key, peerCertDer):
-      plaintext = secretbox.open(base64_decode(secretB64), nonce, key)
-      must equal sha256(peerCertDer) exactly (timingSafeEqual), else throw
-
-So, from OUR (bridge/server) side, symmetric to the above:
-  - keyExchange: receive controller's ephemeral pubkey, generate our own
-    ephemeral keypair, reply with our pubkey. Shared secret S is computed
-    identically (scalarMult is commutative: scalarMult(ourScalar,
-    controllerPub) == scalarMult(controllerScalar, ourPub)); blake2b mix-in
-    order MUST be (sharedPoint, controllerPub, bridgePub, kdfValue) exactly
-    as above, order matters.
-  - authorize: receive {clientID, secret}. secret must decrypt (secretbox,
-    BRIDGE_HANDSHAKE_NONCE, S) to exactly sha256(DER of the client TLS cert
-    the NVR itself presented to US during our TLS handshake) -- i.e. our own
-    tls.getpeercert(binary_form=True) on this connection, IF the NVR
-    performs mutual-TLS and presents a client cert (requires our TLS server
-    to actually request one via CERT_OPTIONAL, not CERT_NONE).
-  - Our authorize reply: {secret: base64(secretbox(sha256(our own TLS
-    server cert DER), BRIDGE_AUTHORIZE_RESPONSE_NONCE, S))}.
-
-The KDF (module 999558) is a deliberately obfuscated, non-standard
-construction -- verified NOT pbkdf2/hmac-sha256/plain sha256 concat. Rather
-than reverse engineer it, we run the real extracted module as a black-box
-Node subprocess (kdf_cli.js) and treat it as an oracle.
+The salt and nonce are not stored in this repo. They are read from
+protect_js.json (see sb_config.protect_constants), which the installer
+extracts from the user's own Protect install. The KDF is a non-standard
+construction, so we don't reimplement it: kdf_cli.js runs the module the
+installer extracted, as a black-box Node subprocess.
 """
 import base64
 import hashlib
@@ -90,20 +38,14 @@ import subprocess
 
 import nacl.bindings as sodium
 
+import sb_config
+
 KDF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kdf")
 KDF_CLI = os.path.join(KDF_DIR, "kdf_cli.js")
 
-# BRIDGE_HANDSHAKE_SALT -- 64 raw bytes, extracted verbatim from service.js
-# module 322508 (t.BRIDGE_HANDSHAKE_SALT), 2026-12-25. This is a DIFFERENT
-# value from the previous (now-invalidated) reconstruction attributed to
-# module 552818/719902 -- that module pair is not the codepath actually
-# exercised by the live NVR for this bridge.
-BRIDGE_HANDSHAKE_SALT = bytes(64)  # placeholder: the real value is extracted from service.js at install time
-
-# BRIDGE_HANDSHAKE_NONCE -- 24 raw bytes (secretbox nonce length), extracted
-# verbatim from module 322508: 20 zero bytes followed by [85,66,78,85]
-# (ASCII "UBNU").
-BRIDGE_HANDSHAKE_NONCE = bytes([0] * 20 + [85, 66, 78, 85])
+_PROTECT = sb_config.protect_constants()
+BRIDGE_HANDSHAKE_SALT = _PROTECT["salt"]
+BRIDGE_HANDSHAKE_NONCE = _PROTECT["nonce"]
 
 
 def _next_bridge_handshake_nonce(nonce: bytes) -> bytes:

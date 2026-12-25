@@ -14,10 +14,12 @@ import time
 import ipaddress
 import json
 
+import sb_config
+
 PORT = 10001
-MAC = "02:00:00:53:42:f5"
-ADVERTISE_IP = "192.168.1.20"
-HOSTNAME = "USL Gateway"
+MAC = sb_config.env("GATEWAY_MAC")
+ADVERTISE_IP = sb_config.env("GATEWAY_IP")
+HOSTNAME = sb_config.env("HOSTNAME_TAG", "USL Gateway")
 FWVERSION = "LS.sav530q.v1.10.0.0.161ecd7.260305.0704"
 SYSID = 0xae90
 STATE_FILE = "/opt/superbridge/state.json"  # owned by ws_client.py
@@ -33,12 +35,12 @@ def is_adopted():
             return bool(json.load(f).get("adopted"))
     except (OSError, ValueError):
         return False
-DEVICE_ID = "22222222-3333-4444-5555-666666666666"
-GUID = bytes.fromhex("11111111222233334444555555555555"[:32])
-# This NVR's own stable controller id - observed both in the real adopted
-# capture's controller_id field and in our own ws_listener authSecret
-# handshake's clientID, so it is this specific console's fixed identity.
-CONTROLLER_ID = bytes.fromhex("00000000000000000000000000000000")
+DEVICE_ID, _guid = sb_config.identity("DISCOVERY")
+GUID = bytes.fromhex(_guid.replace("-", "")[:32])
+# The console's own anonymous device id (unifi-core settings.yaml
+# anonymous_device_id), as observed in the real adopted capture's
+# controller_id field and in the ws_listener authorize clientID.
+CONTROLLER_ID = bytes.fromhex(sb_config.env("CONTROLLER_ID").replace("-", ""))
 
 _HEADER = struct.Struct(">BBH")
 _TLV = struct.Struct(">BH")
