@@ -263,7 +263,15 @@ preflight() {
     say "SuperBridge deploy $SB_VERSION"
     say "Log: $LOG"
     logonly "script version: $SB_VERSION"
-    logonly "git commit: $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo none)$(git -C "$REPO" diff --quiet 2>/dev/null || echo ' (modified)')"
+    local commit
+    if commit=$(git -C "$REPO" rev-parse --short HEAD 2>/dev/null); then
+        git -C "$REPO" diff --quiet 2>/dev/null || commit+=" (modified)"
+    elif [[ -f "$REPO/COMMIT" ]]; then
+        commit="$(head -c 64 "$REPO/COMMIT") (from COMMIT file, not a git checkout)"
+    else
+        commit="unknown (not a git checkout)"
+    fi
+    logonly "git commit: $commit"
     logonly "pve: $(pveversion 2>/dev/null)"
     logonly "node: $LOCAL_NODE"
     logonly "cluster: $(pvecm status 2>/dev/null | awk -F': *' '/^Name:/{print $2; exit}' || true)"
