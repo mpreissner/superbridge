@@ -330,7 +330,7 @@ def connect_and_handshake(host, port, state, mac=MAC):
             _save_state(state)
             log(f"  *** {fn} received -> factory reset: state cleared, restarting services in 1s ***")
             subprocess.Popen(
-                ["sh", "-c", "sleep 1 && systemctl restart superbridge-lora-probe.service superbridge-ws.service"],
+                ["sh", "-c", "sleep 1 && systemctl restart superbridge-lora.service superbridge-ws.service"],
                 start_new_session=True,
             )
             return {"status": "ok"}

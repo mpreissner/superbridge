@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TLS + WebSocket listener on :8571 - the port.js-confirmed "lorabrd" bridge-server
+"""SuperBridge LoRa gateway: TLS + WebSocket server on :8571 - the port.js-confirmed "lorabrd" bridge-server
 port (LinkStationReportedPortsSchema.lorabrd, service.js module 983266).
 
 Per superlink2mqtt/docs/protocol/controller_websocket_api.md, in the real
@@ -352,7 +352,7 @@ def _apply_installed_version(key, image):
         return
     set_sensor_state(key, fw_version=[*ver, 0])
     log(f"  LORA FW: {key} installed firmware is {'.'.join(map(str, ver))}")
-_PROBE_START = None  # set in main() (wall clock); UPTIME fallback when a sensor has no booted_at
+_START = None  # set in main() (wall clock); UPTIME fallback when a sensor has no booted_at
 
 
 def _default_property_value(mac, prop_id):
@@ -366,7 +366,7 @@ def _default_property_value(mac, prop_id):
     if prop_id == PROP_UPTIME:
         # Counts from the sensor's adoption (booted_at, wall clock) so a probe
         # restart doesn't look like a sensor reboot to Protect.
-        up = int(time.time() - entry.get("booted_at", _PROBE_START or time.time()))
+        up = int(time.time() - entry.get("booted_at", _START or time.time()))
         return struct.pack(">I", up)
     if prop_id == PROP_BATTERY:
         # charge %, voltage mV u16BE, flags (bit0 low, bit1 plugged, bit2 charging)
@@ -1166,9 +1166,9 @@ def handle(conn, addr):
 
 
 def main():
-    global _PROBE_START
+    global _START
     import time
-    _PROBE_START = time.time()
+    _START = time.time()
     start_control_server()
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
@@ -1176,7 +1176,7 @@ def main():
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
     srv.listen(5)
-    log(f"lora_probe_server listening on {BIND_HOST}:{BIND_PORT} "
+    log(f"lora_gateway listening on {BIND_HOST}:{BIND_PORT} "
         f"(TLS via pyOpenSSL, self-signed, VERIFY_PEER/always-accept, bridge_id={BRIDGE_ID}, "
         f"handles bridgeInfoGet/keyExchange/authorize with real crypto)")
     while True:

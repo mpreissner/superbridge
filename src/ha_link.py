@@ -1,5 +1,5 @@
 """Links published SuperBridge devices (entity_map.json, edited in the admin
-UI) to the virtual LoRa sensors lora_probe_server presents to Protect.
+UI) to the virtual LoRa sensors lora_gateway presents to Protect.
 
 Each published door_window device becomes one USL-Entry sensor whose MAC is
 derived from the device id, and whose entry/tamper/battery state follows
