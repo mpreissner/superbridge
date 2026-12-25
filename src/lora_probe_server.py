@@ -651,6 +651,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
             # pure ack - no crypto/state needed to unblock the flow.
             log(f"  [{peer}] RPC: addDevice params mac={params.get('mac')!r} "
                 f"key={params.get('key')!r} fallbackKey={params.get('fallbackKey')!r}")
+            _set_held(peer, params.get("mac"), True)
             # connectDevice() sends fallbackKey=credentials[64:] only once the
             # device holds ECDH-derived credentials, i.e. after ADOPT_RESPONSE.
             if params.get("fallbackKey") and _load_sensors().get(
@@ -675,7 +676,10 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
             # await on this RPC hanging forever and stalled the whole
             # adoption flow right after ADOPT_RESPONSE - this was bug #3.
             # Schema per module 742072 is response: z.object({}), a pure ack.
+            # Also sent when the sensor is moved to another gateway: stop
+            # forwarding its reports until Protect adds it back.
             log(f"  [{peer}] RPC: removeDevice params mac={params.get('mac')!r}")
+            _set_held(peer, params.get("mac"), False)
             result = {}
         elif method == "sendMessage":
             # Ground-truthed live from the real NVR (2026-12-25), sent right
@@ -901,8 +905,22 @@ TEST_DISCOVERY_DEVICE = {
 # pyOpenSSL Connections are not safe for concurrent send/recv from different
 # threads, so other threads never write to a link: they queue frames, and the
 # link's own handler thread sends them between reads.
-_links = []  # [{"peer", "queue", "handshake"}], most recent last
+_links = []  # [{"peer", "queue", "handshake", "held"}], most recent last
 _links_lock = threading.Lock()
+
+
+def _set_held(peer, mac, held):
+    """Track which sensors Protect has given this link. Protect sends
+    addDevice for every sensor it routes through a bridge (including on each
+    reconnect) and removeDevice when it moves one away, e.g. when the user
+    locks the sensor to another gateway (service.js assignDeviceBridge ->
+    loraBridge.device.connect -> removeDevice old, addDevice new). A real
+    gateway only forwards traffic for sensors it holds keys for."""
+    mac = _norm_mac(mac)
+    with _links_lock:
+        for l in _links:
+            if l["peer"] == peer:
+                (l["held"].add if held else l["held"].discard)(mac)
 
 # Properties pushed when sensor state changes. Protect applies a
 # PROPERTY_REPORT from any messageReceived; tag 0 skips its request lookup
@@ -918,7 +936,8 @@ def _colon_mac(mac):
 
 def push_property_report(mac, prop_ids=STATE_REPORT_PROPS):
     """Queue an unsolicited PROPERTY_REPORT for mac on the newest
-    authorised link. Returns the peer it was queued on, or None."""
+    authorised link that holds it. Returns the peer, or None."""
+    mac = _norm_mac(mac)
     props = [(pid, 0, _default_property_value(mac, pid)) for pid in prop_ids]
     report = encode_property_report(0, props)
     frame = build_event_frame("messageReceived", {
@@ -927,13 +946,15 @@ def push_property_report(mac, prop_ids=STATE_REPORT_PROPS):
         "signal": {"rssi": -60, "snr": 10},
     })
     with _links_lock:
-        live = [l for l in _links if l["handshake"].shared_secret is not None]
+        live = [l for l in _links
+                if l["handshake"].shared_secret is not None and mac in l["held"]]
         link = live[-1] if live else None
     if link is None:
-        log(f"  push {_norm_mac(mac)}: no authorised link, report dropped")
+        log(f"  push {mac}: not held by any authorised link "
+            f"(not added, or moved to another gateway), report dropped")
         return None
     link["queue"].put(frame)
-    log(f"  push {_norm_mac(mac)} -> {link['peer']}: PROPERTY_REPORT tag=0 {report.hex()}")
+    log(f"  push {mac} -> {link['peer']}: PROPERTY_REPORT tag=0 {report.hex()}")
     return link["peer"]
 
 
@@ -1116,7 +1137,8 @@ def handle(conn, addr):
                     log(f"  [{peer}] failed to send handshake response: {e!r}")
                     break
                 upgraded = True
-                link = {"peer": peer, "queue": queue.Queue(), "handshake": handshake}
+                link = {"peer": peer, "queue": queue.Queue(), "handshake": handshake,
+                        "held": set()}
                 with _links_lock:
                     _links.append(link)
                 ws_buf = remainder
