@@ -104,8 +104,12 @@ def read_device_state(cfg, device):
     unavailable or unknown are left out so the last good value stays."""
     roles, fields, sysid = device["roles"], {}, device["sysid"]
     binary = {44692: (("primary", "entry_open"), ("tamper", "tamper")),
-              44707: (("primary", "motion"),),
-              44690: (("primary", "leak"),)}.get(sysid, ())
+              44707: (("primary", "motion"), ("tamper", "tamper")),
+              44690: (("primary", "leak"), ("leak_ext", "leak_ext")),
+              44694: (("tamper", "tamper"), ("fault", "smoke_fault"),
+                      ("co_fault", "co_fault"), ("clean", "smoke_clean"),
+                      ("end_of_life", "smoke_eol"))}.get(sysid, ())
+    binary += (("battery_low", "battery_low"),)
     for role, field in binary:
         e = _role_entity(roles, role)
         if e:
@@ -136,6 +140,20 @@ def read_device_state(cfg, device):
             fields["temp"] = round(t, 2)
         except ValueError:
             pass
+    numeric = {44690: (("humidity", "humidity", 0, 100),
+                       ("illuminance", "light", 0, 65535))}.get(sysid, ())
+    for role, field, lo, hi in numeric:
+        e = _role_entity(roles, role)
+        if e:
+            try:
+                fields[field] = max(lo, min(hi, round(float(_fetch_state(cfg, e)))))
+            except (TypeError, ValueError):
+                pass
+    e = _role_entity(roles, "button") if sysid == 44692 else None
+    if e:
+        s = _fetch_state(cfg, e)
+        if s not in (None, "unavailable", "unknown"):
+            fields["button_state"] = s
     e = _role_entity(roles, "battery")
     if e:
         s = _fetch_state(cfg, e)
@@ -188,6 +206,11 @@ class HALink:
                 del self._errors[mac]
             stored = self.current(mac)
             changed = {k: v for k, v in fields.items() if stored.get(k) != v}
+            if "button_state" in changed and stored.get("button_state") is not None:
+                # binary_sensor: a press is off -> on. event / input_button /
+                # button: the state is the last press time, so any change is one.
+                new = changed["button_state"]
+                changed["button"] = new == "on" if new in ("on", "off") else True
             if changed:
                 self.log(f"  ha_link: {dev['name']} [{mac}] changed {changed}")
                 self.on_change(mac, changed)

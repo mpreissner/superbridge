@@ -213,10 +213,13 @@ PROP_TEMPERATURE = 7
 PROP_TEMPERATURE_CONFIG = 8
 PROP_HUMIDITY = 9
 PROP_HUMIDITY_CONFIG = 10
+PROP_AMBIENT_LIGHT = 11
+PROP_AMBIENT_LIGHT_CONFIG = 12
 PROP_REPORT_INTERVAL = 13
 PROP_ENTRY_DETECTED = 15
 PROP_ENTRY_CONFIG = 16
 PROP_FIRMWARE_VERSION = 17
+PROP_BUTTON_PRESSED = 19
 PROP_TAMPER_DETECTED = 20
 PROP_TAMPER_CONFIG = 21
 PROP_MOTION_DETECTED = 23
@@ -225,6 +228,7 @@ PROP_SMOKE_STATUS = 27
 PROP_SMOKE_ALARM_SILENCE = 28
 PROP_SMOKE_TROUBLE_SILENCE = 29
 PROP_SMOKE_TEST = 30
+PROP_LED_FEEDBACK_CONFIG = 32
 
 # Value sizes, from module 192795's decoders (assert e.length) and, for the
 # set-only properties with no decoder, its encoders (Buffer.alloc):
@@ -238,7 +242,11 @@ PROP_SMOKE_TEST = 30
 #   MOTION_DETECTED u32BE timestamp (pir = timestamp != 0; Protect clears pir
 #   itself after 30 s); MOTION_CONFIG flags + sensitivity (encode only);
 #   SMOKE_STATUS flags, alarmFlags, troubleFlags, smoke u16BE, co u16BE,
-#   batteryVoltage u16BE; SMOKE_*_SILENCE / SMOKE_TEST flags (encode only).
+#   batteryVoltage u16BE; SMOKE_*_SILENCE / SMOKE_TEST flags (encode only);
+#   AMBIENT_LIGHT value u16BE + flags (-> als); AMBIENT_LIGHT_CONFIG lo u16BE,
+#   hi u16BE, flags; BUTTON_PRESSED u32BE press instant (seconds; Protect
+#   drops a press whose instant is <= the last one it handled per channel);
+#   LED_FEEDBACK_CONFIG bit0 enabled.
 PROPERTY_SIZES = {
     PROP_UPTIME: 4, PROP_BATTERY: 4, PROP_LEAK_DETECTED: 1, PROP_LEAK_CONFIG: 1,
     PROP_TEMPERATURE: 3, PROP_TEMPERATURE_CONFIG: 5, PROP_HUMIDITY: 2,
@@ -247,6 +255,8 @@ PROPERTY_SIZES = {
     PROP_TAMPER_CONFIG: 1, PROP_MOTION_DETECTED: 4, PROP_MOTION_CONFIG: 2,
     PROP_SMOKE_STATUS: 9, PROP_SMOKE_ALARM_SILENCE: 1,
     PROP_SMOKE_TROUBLE_SILENCE: 1, PROP_SMOKE_TEST: 1,
+    PROP_AMBIENT_LIGHT: 3, PROP_AMBIENT_LIGHT_CONFIG: 5, PROP_BUTTON_PRESSED: 4,
+    PROP_LED_FEEDBACK_CONFIG: 1,
 }
 
 # Messages every simulated sensor accepts as downlinks, per the MessageId
@@ -261,10 +271,21 @@ _COMMON = [PROP_UPTIME, PROP_BATTERY, PROP_REPORT_INTERVAL, PROP_FIRMWARE_VERSIO
 # properties advertised in DEVICE_INFO_REPORT as {propertyId: channelCount}
 # (Protect derives the device's feature flags from this table), and the
 # properties pushed when sensor state changes. All are platform st50h.
+# Each property list is what the real model has, so Protect shows exactly
+# the features real hardware would:
+#   Entry: a real USL Entry DEVICE_INFO_REPORT (superlink2mqtt,
+#     tests/test_appmsg_real_capture.py) lists ENTRY, TAMPER, BUTTON_PRESSED,
+#     LED_FEEDBACK_CONFIG, ... (SIGNAL, LED_ENABLED and id 18 are left out:
+#     Protect ignores them).
+#   Motion: spec sheet PIR + tamper switch. Environmental: temperature,
+#     humidity, ambient light, water sensor + AUX probe (no tamper).
+#   Smoke: smoke, CO, tamper switch (spec sheet); its troubles come in
+#     SMOKE_STATUS (SENSOR_TYPES nonHushableTroubles).
 SENSOR_PROFILES = {
     44692: {"name": "USL-Entry-US", "product": "usl-entry",
             "props": {**dict.fromkeys(_COMMON, 1), PROP_ENTRY_DETECTED: 1,
-                      PROP_ENTRY_CONFIG: 1, PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1},
+                      PROP_ENTRY_CONFIG: 1, PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1,
+                      PROP_BUTTON_PRESSED: 1, PROP_LED_FEEDBACK_CONFIG: 1},
             "report": [PROP_ENTRY_DETECTED, PROP_TAMPER_DETECTED]},
     44707: {"name": "USL-Motion-US", "product": "usl-motion",
             "props": {**dict.fromkeys(_COMMON, 1), PROP_MOTION_DETECTED: 1,
@@ -274,13 +295,14 @@ SENSOR_PROFILES = {
     44690: {"name": "USL-Environmental-US", "product": "usl-environmental",
             "props": {**dict.fromkeys(_COMMON, 1), PROP_LEAK_DETECTED: 2,
                       PROP_LEAK_CONFIG: 2, PROP_TEMPERATURE: 1,
-                      PROP_TEMPERATURE_CONFIG: 1, PROP_HUMIDITY: 1, PROP_HUMIDITY_CONFIG: 1},
-            "report": [PROP_LEAK_DETECTED, PROP_TEMPERATURE, PROP_HUMIDITY]},
+                      PROP_TEMPERATURE_CONFIG: 1, PROP_HUMIDITY: 1, PROP_HUMIDITY_CONFIG: 1,
+                      PROP_AMBIENT_LIGHT: 1, PROP_AMBIENT_LIGHT_CONFIG: 1},
+            "report": [PROP_LEAK_DETECTED, PROP_TEMPERATURE, PROP_HUMIDITY, PROP_AMBIENT_LIGHT]},
     44694: {"name": "USL-Smoke-US", "product": "usl-smoke",
             "props": {**dict.fromkeys(_COMMON, 1), PROP_SMOKE_STATUS: 1,
                       PROP_SMOKE_ALARM_SILENCE: 1, PROP_SMOKE_TROUBLE_SILENCE: 1,
-                      PROP_SMOKE_TEST: 1},
-            "report": [PROP_SMOKE_STATUS]},
+                      PROP_SMOKE_TEST: 1, PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1},
+            "report": [PROP_SMOKE_STATUS, PROP_TAMPER_DETECTED]},
 }
 DEFAULT_SYSID = 44692
 SMOKE_COMMAND_PROPS = (PROP_SMOKE_ALARM_SILENCE, PROP_SMOKE_TROUBLE_SILENCE, PROP_SMOKE_TEST)
@@ -294,6 +316,11 @@ def supported_properties(sysid):
     """DEVICE_INFO_REPORT table: [(propertyId, channelCount, valueSize)]."""
     return [(pid, ch, PROPERTY_SIZES[pid])
             for pid, ch in sorted(sensor_profile(sysid)["props"].items())]
+
+
+def profile_signature(sysid):
+    """What a DEVICE_INFO_REPORT advertises, to notice a profile change."""
+    return [[pid, ch] for pid, ch, _ in supported_properties(sysid)]
 
 FW_VERSION = (1, 0, 0, 1)  # major, minor, patch, buildId
 
@@ -413,8 +440,14 @@ def _smoke_status(entry):
     flags = 0x01 | 0x02 | (0x04 if entry.get("smoke_testing") else 0)  # enabled, ready, testing
     alarm = ((0x01 if entry.get("alarm_silenced") else 0) |
              (0x02 if entry.get("smoke") else 0) | (0x04 if entry.get("co") else 0))
+    # trouble: bit0 hushed, bit1 batteryLow, bit2 cleanSmokeSensor,
+    # bit3 smokeSensorFault, bit4 coSensorFault, bit5 endOfLife
     trouble = ((0x01 if entry.get("trouble_hushed") else 0) |
-               (0x02 if _battery_low(entry) else 0))
+               (0x02 if _battery_low(entry) else 0) |
+               (0x04 if entry.get("smoke_clean") else 0) |
+               (0x08 if entry.get("smoke_fault") else 0) |
+               (0x10 if entry.get("co_fault") else 0) |
+               (0x20 if entry.get("smoke_eol") else 0))
     return struct.pack(">BBBHHH", flags, alarm, trouble,
                        int(entry.get("smoke_value", 0)), int(entry.get("co_value", 0)), 3000)
 
@@ -476,6 +509,14 @@ def _default_property_value(mac, prop_id, channel=0):
         return struct.pack(">HHHI", *sensor_fw_version(mac))
     if prop_id == PROP_TAMPER_DETECTED:
         return bytes([1 if entry.get("tamper") else 0])
+    if prop_id == PROP_AMBIENT_LIGHT:
+        return struct.pack(">HB", max(0, min(65535, int(entry.get("light", 100)))), 0)
+    if prop_id == PROP_AMBIENT_LIGHT_CONFIG:
+        return struct.pack(">HHB", 0, 65535, 0x01)
+    if prop_id == PROP_BUTTON_PRESSED:
+        return struct.pack(">I", int(entry.get("button_at", 0)))
+    if prop_id == PROP_LED_FEEDBACK_CONFIG:
+        return bytes([0x01])
     return None
 
 
@@ -832,6 +873,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                         supported_message_ids=SUPPORTED_MESSAGE_IDS,
                         supported_properties=supported_properties(sysid),
                     )
+                    set_sensor_state(mac_hex, profile_sig=profile_signature(sysid))
                     sendmessage_reply_event = {
                         "mac": _colon_mac(params.get("mac")),
                         "data": report.hex(),
@@ -864,6 +906,9 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                             if pid not in channels:
                                 log(f"  [{peer}] LORA: PROPERTY_REQUEST asks unsupported property {pid}, skipped")
                                 continue
+                            if pid == PROP_BUTTON_PRESSED and not _load_sensors().get(
+                                    _norm_mac(mac), {}).get("button_at"):
+                                continue  # Protect raises any reported instant as a press
                             props += [(pid, ch, _default_property_value(mac, pid, ch))
                                       for ch in range(channels[pid])]
                         resp = encode_property_report(msg_tag, props)
@@ -1098,21 +1143,32 @@ CONTROL_FIELDS = {
     "entry_open": bool, "tamper": bool, "battery": int, "battery_low": bool,
     "motion": bool, "leak": bool, "leak_ext": bool, "temp": float, "humidity": int,
     "smoke": bool, "co": bool, "smoke_value": int, "co_value": int,
+    "smoke_fault": bool, "co_fault": bool, "smoke_clean": bool, "smoke_eol": bool,
+    "light": int, "button": bool,
 }
 SMOKE_TEST_SECONDS = 10
 
 
 def apply_sensor_fields(mac, fields):
     """Store state fields, adding what follows from them: the onset time of
-    a motion event, and the end of an alarm silence once the alarm clears."""
+    a motion event, the end of an alarm silence once the alarm clears, and
+    the instant of a button press. Returns the properties to push."""
     fields = dict(fields)
     entry = _load_sensors().get(_norm_mac(mac), {})
+    push = state_report_props(mac)
+    if fields.pop("button", False):
+        # Seconds since the sensor booted, strictly increasing so Protect
+        # never drops it as a resend.
+        up = int(time.time() - entry.get("booted_at", _START or time.time()))
+        fields["button_at"] = max(up, int(entry.get("button_at", 0)) + 1)
+        push = push + [PROP_BUTTON_PRESSED]
     if fields.get("motion") and not entry.get("motion"):
         fields["motion_at"] = int(time.time())
     if ("smoke" in fields or "co" in fields) and not (
             fields.get("smoke", entry.get("smoke")) or fields.get("co", entry.get("co"))):
         fields["alarm_silenced"] = False
     set_sensor_state(mac, **fields)
+    return push
 
 
 def _end_smoke_test(mac):
@@ -1151,9 +1207,8 @@ class _ControlHandler(BaseHTTPRequestHandler):
             fields = {k: CONTROL_FIELDS[k](v) for k, v in body.items() if k in CONTROL_FIELDS}
         except (ValueError, TypeError) as e:
             return self._reply(400, {"error": str(e)})
-        if fields:
-            apply_sensor_fields(mac, fields)
-        peer = push_property_report(mac)
+        push = apply_sensor_fields(mac, fields) if fields else None
+        peer = push_property_report(mac, push)
         self._reply(200 if peer else 503, {"mac": mac, "set": fields, "pushed_to": peer})
 
     def log_message(self, fmt, *args):
@@ -1188,9 +1243,23 @@ def discovery_results():
 
 
 def _on_ha_change(mac, fields):
-    apply_sensor_fields(mac, fields)
+    push = apply_sensor_fields(mac, fields)
     if sensor_adopted(mac):
-        push_property_report(mac)
+        push_property_report(mac, push)
+
+
+def _resync_changed_profiles():
+    """An adopted sensor whose advertised properties changed since Protect
+    last read its DEVICE_INFO_REPORT is given a fresh boot: its UPTIME goes
+    back, which Protect treats as a reboot and answers with a property sync
+    that includes DEVICE_INFO (service.js onDeviceMessage, UPTIME case)."""
+    data = _load_sensors()
+    for dev in all_sensors():
+        entry = data.get(dev["mac"], {})
+        sig = profile_signature(dev["sysid"])
+        if entry.get("adopted") and entry.get("profile_sig") != sig:
+            log(f"  {dev['mac']}: advertised properties changed, rebooting it so Protect re-reads them")
+            set_sensor_state(dev["mac"], booted_at=time.time(), button_at=0, profile_sig=sig)
 
 
 def _on_ha_heartbeat(mac):
@@ -1334,6 +1403,7 @@ def main():
     global _START
     import time
     _START = time.time()
+    _resync_changed_profiles()
     start_control_server()
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
