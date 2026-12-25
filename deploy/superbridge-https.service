@@ -1,0 +1,17 @@
+[Unit]
+Description=SuperBridge device HTTPS API on 443 (adoption /api/1.2/manage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/https_responder.py 443
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/opt/superbridge/443.log
+StandardError=append:/opt/superbridge/443.log
+
+[Install]
+WantedBy=multi-user.target

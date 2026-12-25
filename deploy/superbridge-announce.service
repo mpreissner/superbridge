@@ -1,0 +1,18 @@
+[Unit]
+Description=SuperBridge UniFi discovery announcer (UDP 10001 to console)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/default/superbridge-announce
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /opt/superbridge/announce.py ${CONSOLE_IP} 10001 ${GATEWAY_IP} ${GATEWAY_MAC} ${HOSTNAME_TAG} ${DEVICE_ID} ${GUID}
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+StandardOutput=append:/opt/superbridge/announce.log
+StandardError=append:/opt/superbridge/announce.log
+
+[Install]
+WantedBy=multi-user.target

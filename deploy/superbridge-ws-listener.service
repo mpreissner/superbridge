@@ -1,0 +1,17 @@
+[Unit]
+Description=SuperBridge bridge-v2 WebSocket listener (TLS 8381)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/ws_listener.py 8381
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/opt/superbridge/8381.log
+StandardError=append:/opt/superbridge/8381.log
+
+[Install]
+WantedBy=multi-user.target

@@ -317,7 +317,22 @@ def connect_and_handshake(host, port, state, mac=MAC):
                 _save_state(state)
                 log("  *** paramAgreement received -> adoption confirmed by Protect, persisted adopted=true ***")
             return {"authToken": secrets.token_hex(16), "features": features_payload()}
-        if fn == "factoryReset":
+        if fn in ("ResetToDefaults", "factoryReset"):
+            # Protect's "Remove" sends ResetToDefaults (captured live, payload {})
+            # and logs "Factory resetting". Do a real reset: forget the adoption
+            # so discovery advertises adoptable again (it reads state.json) and we
+            # stop redialling this controller, then restart our services so no
+            # in-memory session survives. A fresh /manage token re-adopts us.
+            # Kept: ha_config.json / entity_map.json (SuperBridge's own HA
+            # integration config, not Protect state).
+            state["adopted"] = False
+            state["token"] = None
+            _save_state(state)
+            log(f"  *** {fn} received -> factory reset: state cleared, restarting services in 1s ***")
+            subprocess.Popen(
+                ["sh", "-c", "sleep 1 && systemctl restart superbridge-lora.service superbridge-ws.service"],
+                start_new_session=True,
+            )
             return {"status": "ok"}
         if fn == "Reboot":
             # Protect's UI "Restart" command (captured live: functionName='Reboot',
