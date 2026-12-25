@@ -103,6 +103,43 @@ MSG_ADOPT_REQUEST = 2
 MSG_ADOPT_RESPONSE = 3
 MSG_DEVICE_INFO_REQUEST = 9
 MSG_DEVICE_INFO_REPORT = 10
+MSG_FACTORY_RESET = 7  # module 70666 MessageId; sent by Protect's sensor unadopt (expectDeviceResponse:false)
+
+# Per-sensor adoption state, persisted so discoveryResult.adopted tells Protect
+# the truth. Reporting adopted:false for a sensor Protect has adopted makes its
+# discovery handler treat it as factory-reset: credentials wiped, device
+# disconnected, canAdopt=true (no Remove button). Survives gateway resets.
+LORA_SENSORS_FILE = "/opt/superbridge/lora_sensors.json"
+_sensors_lock = threading.Lock()
+
+
+def _norm_mac(mac):
+    return (mac or "").replace(":", "").upper()
+
+
+def _load_sensors():
+    try:
+        with open(LORA_SENSORS_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def sensor_adopted(mac):
+    return bool(_load_sensors().get(_norm_mac(mac), {}).get("adopted"))
+
+
+def set_sensor_state(mac, **fields):
+    import os
+    with _sensors_lock:
+        data = _load_sensors()
+        entry = data.setdefault(_norm_mac(mac), {})
+        entry.update(fields)
+        tmp = LORA_SENSORS_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, indent=2)
+        os.replace(tmp, LORA_SENSORS_FILE)
+    log(f"  SENSOR STATE: {_norm_mac(mac)} -> {entry}")
 
 
 def decode_message_header(data: bytes):
@@ -296,7 +333,7 @@ def build_tagged_submessage(tag: int, flag: int, data: bytes) -> bytes:
     return bytes([tag, flag, 0, 0, 0, 0]) + struct.pack(">H", len(data)) + data
 
 
-def decode_ws_frames(buf, peer, on_text=None, on_binary=None):
+def decode_ws_frames(buf, peer, on_text=None, on_binary=None, on_ping=None):
     """Decode as many complete WS frames as are present in buf. Returns leftover bytes."""
     while True:
         if len(buf) < 2:
@@ -348,6 +385,11 @@ def decode_ws_frames(buf, peer, on_text=None, on_binary=None):
             code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else None
             reason = payload[2:].decode("utf-8", "replace") if len(payload) > 2 else ""
             log(f"  [{peer}] WS frame op=close code={code} reason={reason!r}")
+        elif opcode == 0x9:
+            # Protect pings every LORA_BRIDGE_PING_INTERVAL_MS and drops the link
+            # with "Pong timeout for LoRa bridge" if no pong (RFC 6455: echo payload).
+            if on_ping is not None:
+                on_ping(payload)
         else:
             log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={payload!r}")
 
@@ -409,6 +451,11 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
             # pure ack - no crypto/state needed to unblock the flow.
             log(f"  [{peer}] RPC: addDevice params mac={params.get('mac')!r} "
                 f"key={params.get('key')!r} fallbackKey={params.get('fallbackKey')!r}")
+            # connectDevice() sends fallbackKey=credentials[64:] only once the
+            # device holds ECDH-derived credentials, i.e. after ADOPT_RESPONSE.
+            if params.get("fallbackKey") and _load_sensors().get(
+                    _norm_mac(params.get("mac")), {}).get("pending"):
+                set_sensor_state(params.get("mac"), adopted=True, pending=False)
             result = {}
         elif method == "removeDevice":
             # Ground-truthed from service.js module 742072's connectDevice():
@@ -462,6 +509,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     device_pub = bytes(device_priv.public_key)
                     device_fallback_pub = bytes(device_fallback_priv.public_key)
                     resp = encode_adopt_response(msg_tag, device_pub, device_fallback_pub)
+                    set_sensor_state(params.get("mac"), pending=True)
                     sendmessage_reply_event = {
                         "mac": TEST_DISCOVERY_DEVICE["mac"],
                         "data": resp.hex(),
@@ -490,6 +538,11 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     }
                     log(f"  [{peer}] LORA: built DEVICE_INFO_REPORT tag={msg_tag} "
                         f"anonymousDeviceId={anon_id.hex()}")
+                elif msg_id == MSG_FACTORY_RESET:
+                    # Protect's unadopt path publishes FACTORY_RESET with
+                    # expectDeviceResponse:false, then disconnects the device.
+                    log(f"  [{peer}] LORA: FACTORY_RESET tag={msg_tag} -> sensor unadopted")
+                    set_sensor_state(params.get("mac"), adopted=False, pending=False)
                 else:
                     log(f"  [{peer}] LORA: unhandled messageId={msg_id} tag={msg_tag}, "
                         f"ack-only (no messageReceived event sent)")
@@ -532,9 +585,11 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
 
     if method == "discoveryStart":
         try:
-            event_frame = build_event_frame("discoveryResult", TEST_DISCOVERY_DEVICE)
+            body = dict(TEST_DISCOVERY_DEVICE,
+                        adopted=sensor_adopted(TEST_DISCOVERY_DEVICE["mac"]))
+            event_frame = build_event_frame("discoveryResult", body)
             _retry_ssl_io(lambda: tls.sendall(event_frame))
-            log(f"  [{peer}] EVENT: sent discoveryResult body={TEST_DISCOVERY_DEVICE}")
+            log(f"  [{peer}] EVENT: sent discoveryResult body={body}")
         except Exception as e:
             log(f"  [{peer}] EVENT: failed to send discoveryResult: {e!r}")
 
@@ -587,7 +642,7 @@ def build_event_frame(name: str, body: dict) -> bytes:
 # "USL-Entry-US" (marketName "USL Entry", a door/window contact sensor),
 # ground-truthed from module 38067 (SENSOR_TYPES).
 TEST_DISCOVERY_DEVICE = {
-    "adopted": False,
+    "adopted": False,  # overridden per send from LORA_SENSORS_FILE
     "mac": "DE:AD:BE:EF:00:01",
     "signal": {"rssi": -60, "snr": 10},
     "ssid": 44692,
@@ -639,7 +694,7 @@ def handle(conn, addr):
         except Exception as e:
             log(f"  [{peer}] get_peer_certificate() raised: {e!r}")
 
-        tls.settimeout(20)
+        tls.settimeout(120)  # Protect keeps the link alive with WS pings
         total = b""
         upgraded = False
         ws_buf = b""
@@ -680,11 +735,18 @@ def handle(conn, addr):
                 upgraded = True
                 ws_buf = remainder
                 on_binary = lambda p: dispatch_rpc(p, peer, tls, handshake, nvr_client_cert_der)
+
+                def on_ping(p):
+                    pong = build_ws_frame(p, opcode=0xA)
+                    try:
+                        _retry_ssl_io(lambda: tls.sendall(pong))
+                    except Exception as e:
+                        log(f"  [{peer}] failed to send pong: {e!r}")
                 if ws_buf:
-                    ws_buf = decode_ws_frames(ws_buf, peer, on_binary=on_binary)
+                    ws_buf = decode_ws_frames(ws_buf, peer, on_binary=on_binary, on_ping=on_ping)
             else:
                 ws_buf += chunk
-                ws_buf = decode_ws_frames(ws_buf, peer, on_binary=on_binary)
+                ws_buf = decode_ws_frames(ws_buf, peer, on_binary=on_binary, on_ping=on_ping)
     finally:
         try:
             tls.close()
