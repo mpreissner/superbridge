@@ -25,6 +25,8 @@
 # Never prints secrets. The caller sanitizes the stream anyway.
 set -Eeuo pipefail
 umask 022
+# pct exec passes the node's LANG through; the CT rarely has that locale.
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
 APP=/opt/superbridge
 ETC=/etc/superbridge
