@@ -272,13 +272,11 @@ Where the build differs from the plan above, the build wins:
 - `install.sh --migrate-preview` on the live CT reproduces its identity exactly.
 - `install.sh --new` then `--upgrade` in a Debian 13 container with systemd and the NVR stubbed: packages, code, extraction, self-test, env, cert, `ha_config.json` (600), refusal of a second `--new`, and no secret in the output.
 - Sanitizer redacts listed secrets, Bearer headers, JWTs and PEM keys, and keeps IPs and MACs.
-
 - `install.sh --packages` in Debian 13 with `--network none` (clean failure naming the cause) and with network (installs, then "already installed").
 - Network hop with a stubbed `pct`: mirror check fails on the Protect net, `stop → set → start` onto the install net with the same hwaddr, check passes, and the final `net0` is restored byte-for-byte.
+- Fresh deploy on a real PVE 9 node (2026-12-25): built on a temporary install network, moved to a Protect VLAN without internet, adopted in Protect. HA on another VLAN needed the CT → HA firewall rule, as the closing notes say. Adopts with a single `DEVICE_ID`/`GUID` for every service.
 
 ### Not yet verified
 
-- `superbridge-deploy.sh` on a real PVE node (new deploy, remote-node upgrade, rollback). Run 3 failed at `apt-get` on a Protect VLAN without internet, which led to the install network.
-- The install-network hop on a real node.
+- `superbridge-deploy.sh` upgrade paths on a real node (remote-node upgrade, rollback, upgrade with the install-network hop).
 - The legacy upgrade of CT 192.168.1.20.
-- Adoption of a fresh deploy with a single `DEVICE_ID`/`GUID` for every service.
