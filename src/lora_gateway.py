@@ -959,32 +959,41 @@ def push_property_report(mac, prop_ids=STATE_REPORT_PROPS):
 
 
 ANNOUNCE_POLL_S = 3
+ANNOUNCE_REPEAT_S = 30
 
 
 def _announce_new_devices_loop():
     """Push discoveryResult for published-but-unadopted devices without
     waiting for Protect's discoveryStart. service.js 7.4.119 onBridgeEvent ->
     onDeviceDiscovery has no "scan active" gate: any valid discoveryResult on
-    an authorised bridge link creates the pending device. Each device is
-    announced once per link; adopting it clears the mark so a later
-    unadopt/remove gets it announced again."""
+    an authorised bridge link creates the pending device and bumps lastSeen.
+    Observed: the Protect UI drops a pending sensor a few minutes after its
+    last discoveryResult (DB row kept), so a newly published device is sent
+    within ANNOUNCE_POLL_S and then repeated every ANNOUNCE_REPEAT_S until
+    adopted. Unpublishing stops the repeats, so it falls out of the list."""
     import time
     while True:
         time.sleep(ANNOUNCE_POLL_S)
         try:
             pending = [b for b in discovery_results()[1:] if not b["adopted"]]
-            adopted = {_norm_mac(b["mac"]) for b in discovery_results()[1:] if b["adopted"]}
+            now = time.time()
             with _links_lock:
                 links = [l for l in _links if l["handshake"].shared_secret is not None]
             for link in links:
-                link["announced"] -= adopted
+                last = link["announced"]
+                for mac in list(last):
+                    if mac not in {_norm_mac(b["mac"]) for b in pending}:
+                        del last[mac]
                 for body in pending:
                     mac = _norm_mac(body["mac"])
-                    if mac in link["announced"]:
+                    if now - last.get(mac, 0) < ANNOUNCE_REPEAT_S:
                         continue
-                    link["announced"].add(mac)
+                    first = mac not in last
+                    last[mac] = now
                     link["queue"].put(build_event_frame("discoveryResult", body))
-                    log(f"  announce {mac} -> {link['peer']}: discoveryResult body={body}")
+                    if first:
+                        log(f"  announce {mac} -> {link['peer']}: discoveryResult body={body} "
+                            f"(repeating every {ANNOUNCE_REPEAT_S}s until adopted)")
         except Exception as e:
             log(f"  announce loop error: {e!r}")
 
@@ -1169,7 +1178,7 @@ def handle(conn, addr):
                     break
                 upgraded = True
                 link = {"peer": peer, "queue": queue.Queue(), "handshake": handshake,
-                        "held": set(), "announced": set()}
+                        "held": set(), "announced": {}}
                 with _links_lock:
                     _links.append(link)
                 ws_buf = remainder
