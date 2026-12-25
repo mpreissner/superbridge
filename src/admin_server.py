@@ -23,7 +23,6 @@ Pure stdlib http.server + requests (for the HA REST calls) - no other deps.
 Config/state files (all in /opt/superbridge/, same convention as
 ws_client.py's state.json):
   ha_config.json  -> {"base_url": "...", "token": "..."}
-  protect_config.json -> {"api_key": "..."}  (mode 600, see protect_api.py)
   entity_map.json -> {"devices": [{"id","name","superlink_type","published": bool,
                                    "roles": {role: entity_id|"__synthetic__"|null}}]}
 
@@ -39,8 +38,6 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
-
-import protect_api
 
 HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
 ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
@@ -475,13 +472,6 @@ class Handler(BaseHTTPRequestHandler):
         if parsed.path == "/ha/config":
             save_ha_config({"base_url": form.get("base_url", "").strip(), "token": form.get("token", "").strip()})
             self.redirect("/")
-        elif parsed.path == "/protect/config":
-            # Blank field keeps the saved key; the key is never sent back out.
-            if form.get("remove") == "1":
-                protect_api.save_key("")
-            elif form.get("api_key", "").strip():
-                protect_api.save_key(form["api_key"].strip())
-            self.redirect("/")
         elif parsed.path == "/devices/create_full":
             self.api_create_full(form)
         elif parsed.path == "/devices/update_full":
@@ -558,31 +548,6 @@ class Handler(BaseHTTPRequestHandler):
 
     # --- pages ---
 
-    def protect_section(self):
-        saved = bool(protect_api.load_key())
-        status_html = ""
-        if saved:
-            try:
-                info = protect_api.get("/meta/info")
-                status_html = f'<p class="ok">Connected: Protect {html.escape(str(info.get("applicationVersion", "ok")))}</p>'
-            except Exception as e:
-                status_html = f'<p class="err">Protect API check failed: {html.escape(str(e))}</p>'
-        placeholder = "saved - leave blank to keep" if saved else "UniFi OS > Integrations > API key"
-        remove = ('<label><input type="checkbox" name="remove" value="1"> Remove saved key</label><br>'
-                  if saved else "")
-        return f"""
-<h2>UniFi Protect</h2>
-<p>Optional. Used to read the installed firmware version from Protect after a
-sensor update, so the Protect VLAN needs no internet access for that.</p>
-{status_html}
-<form method="post" action="/protect/config">
-  <p>Protect API key<br>
-  <input type="password" name="api_key" value="" autocomplete="off" placeholder="{placeholder}"></p>
-  {remove}
-  <button class="btn" type="submit">Save &amp; Test</button>
-</form>
-"""
-
     def page_settings(self):
         cfg = load_ha_config()
         status_html = ""
@@ -605,7 +570,7 @@ sensor update, so the Protect VLAN needs no internet access for that.</p>
   <button class="btn" type="submit">Save &amp; Test</button>
 </form>
 <p><a href="/devices">&rarr; Create SuperLink devices</a> once connected.</p>
-""" + self.protect_section() + PAGE_FOOT
+""" + PAGE_FOOT
         self._send(body)
 
     def page_entities(self, query):

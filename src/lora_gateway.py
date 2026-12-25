@@ -420,44 +420,7 @@ def lookup_firmware_version(image, product, platform=FUS_PLATFORM, timeout=4):
     return None
 
 
-def _parse_version(s):
-    import re
-    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", str(s or ""))
-    return tuple(int(x) for x in m.groups()) if m else None
-
-
-def protect_installed_version(key):
-    """(major, minor, patch) Protect lists for this sensor, else None.
-
-    Protect only pushes a sensor that is behind its latestFirmwareVersion, so
-    once a transfer completes that field names what was installed. Needs the
-    Protect API key (protect_api.py); None when it is unset or yields nothing."""
-    import protect_api
-    if not protect_api.load_key():
-        return None
-    try:
-        rec = protect_api.sensor(key)
-    except Exception as e:
-        log(f"  LORA FW: {key} Protect API lookup failed: {e!r}")
-        return None
-    if rec is None:
-        log(f"  LORA FW: {key} not found in Protect API sensors")
-        return None
-    for field in ("latestFirmwareVersion", "firmwareVersion"):
-        ver = _parse_version(rec.get(field))
-        if ver:
-            log(f"  LORA FW: {key} Protect API {field}={rec.get(field)}")
-            return ver
-    log(f"  LORA FW: {key} Protect API sensor record has no firmware version fields")
-    return None
-
-
 def _apply_installed_version(key, image):
-    ver = protect_installed_version(key)
-    if ver:
-        set_sensor_state(key, fw_version=[*ver, 0])
-        log(f"  LORA FW: {key} installed firmware is {'.'.join(map(str, ver))}")
-        return
     try:
         ver = lookup_firmware_version(image, sensor_profile(_sensor_sysid(key))["product"])
     except Exception as e:
