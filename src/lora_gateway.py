@@ -1267,6 +1267,19 @@ def _on_ha_heartbeat(mac):
         push_property_report(mac)
 
 
+def _test_sensor_heartbeat_loop():
+    """HALink heartbeats only HA-linked devices. Test sensors need their own
+    periodic report or Protect marks them offline once they go quiet."""
+    while True:
+        time.sleep(ha_link.HEARTBEAT_SECONDS)
+        try:
+            for dev in ha_link.test_sensors():
+                if sensor_adopted(dev["mac"]):
+                    push_property_report(dev["mac"])
+        except Exception as e:
+            log(f"  test sensor heartbeat error: {e!r}")
+
+
 def _retry_ssl_io(fn):
     """pyOpenSSL raises SSL.WantReadError/WantWriteError when the
     underlying blocking socket's single read/write didn't fully satisfy
@@ -1408,6 +1421,7 @@ def main():
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
     threading.Thread(target=_announce_new_devices_loop, daemon=True).start()
+    threading.Thread(target=_test_sensor_heartbeat_loop, daemon=True).start()
     # Protect's HA integration re-imports adopted sensors; disable those copies.
     ha_registry.start(log)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
