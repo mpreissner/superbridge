@@ -161,7 +161,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 
 ## Install network
 
-Many sites block the internet from the Protect VLAN. Install needs the Debian mirrors for `apt`, and that is what the install network is for. At runtime only sensor firmware updates need the internet ([below](#sensor-firmware-updates)), and the install network can't help with them.
+Many sites block the internet from the Protect VLAN. Install needs the Debian mirrors for `apt`, and that is what the install network is for. At runtime, only the firmware catalogue that sensor updates rely on needs the internet ([below](#sensor-firmware-updates)), and an upgrade can refresh it through the same install network.
 
 - The CT is created with its final MAC on the install network (bridge/VLAN/IP of the user's choice), packages are installed, then `net0` is replaced with the Protect network's and the CT restarted. Nothing but `net0` changes.
 - With the direct path ("has internet, or not sure"), a failed mirror check offers retry (after fixing firewall/DNS), a temporary install network, or abort. Choosing the install network there needs no restart of the prompts.
@@ -180,13 +180,26 @@ Printed at the end of every deploy and upgrade:
 | CT → Home Assistant | the HA URL's port | if HA is configured |
 | admin → CT | TCP 8099 | admin UI |
 | CT → internet | HTTP to Debian mirrors | install, and upgrades that add packages |
-| CT → `fw-update.ui.com` | HTTPS | whenever Protect updates sensor firmware |
+| CT → `fw-update.ui.com` | HTTPS | firmware catalogue refresh; optional (the upgrade can hop to the install network) |
 
 ### Sensor firmware updates
 
-An OTA never states its version. After a transfer completes, `lora_gateway` matches the image md5 against the firmware update service. If the service can't be reached, the sensor keeps its old version, and Protect re-pushes the same image about every 25 s and keeps flagging an update. Protect's Integration API does not expose firmware versions for sensors (checked on Protect 7.4.119), and an API key is refused on the private API, so the NVR can't answer either.
+An OTA never states its version. After a transfer completes, `lora_gateway` matches the image md5 against Ubiquiti's firmware update service (FUS). The NVR can't help: Protect's Integration API has no firmware fields for sensors (checked on Protect 7.4.119), and the private API refuses an API key.
 
-The closing notes say so with a warning. The user either allows `fw-update.ui.com` permanently, or opens it while sensors update. A VLAN hop doesn't work: it changes `GATEWAY_IP`, and the lookup needs Protect and the internet at the same moment.
+**Firmware catalogue.** `/opt/superbridge/fw_catalog.json` maps md5 to `{product, version}` for every USL product, taken from FUS `firmware-latest` (release channel). `src/fw_catalog.py` owns it:
+
+- `refresh`: fetch every product, merge into the file (entries are never dropped), and write it atomically. If any fetch fails, the file is left untouched.
+- `version_for(image, product)`: the local catalogue first, then a live FUS query, whose hit is added to the catalogue.
+- Gateway start: for each sensor, the newest captured image (written only after a COMPLETED transfer) is looked up in the catalogue. If that version is newer than the sensor's `fw_version`, the sensor is updated. A sensor stuck in Protect's re-push loop is therefore fixed by refreshing the catalogue and restarting, with no further push. (Unverified: when Protect re-reads the version. It does on reconnect, and the restart reconnects.)
+
+**Who refreshes it:**
+
+- `install.sh --refresh-catalog` runs `fw_catalog.py refresh` from the bundle. `--new` and `--upgrade` also try it when `fw-update.ui.com:443` answers within 4 s, and carry on without it if it doesn't.
+- The deploy script, on a new deploy, refreshes while still on the install network, before moving to the Protect network.
+- The deploy script, on an upgrade, checks `fw-update.ui.com:443` from the CT. If it's unreachable, it offers to refresh via the temporary install network (the same hop as for packages, with the gateway off Protect for a minute or two), or to skip. The hop covers packages and the catalogue in one trip: move, packages if needed, catalogue, move back, then install.
+- Running the upgrade with the same version is the supported "refresh the catalogue" action. It's what the user does whenever Protect shows a sensor update.
+
+**User guidance (closing notes, README):** either allow HTTPS to `fw-update.ui.com` permanently, or run the deploy script's upgrade before updating sensors in Protect (or afterwards, if Protect already pushed). A sensor release newer than the catalogue is pushed in a loop until the catalogue is refreshed.
 
 ## Protect JavaScript extraction
 

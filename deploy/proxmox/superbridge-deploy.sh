@@ -417,7 +417,8 @@ ask_net() {
     fi
 }
 
-# The temporary network used only while packages install.
+# The temporary network used only while packages install or the firmware
+# catalogue refreshes.
 USE_INSTALL_NET=0 INST_BRIDGE="" INST_VLAN="" INST_IP="" INST_GW=""
 ON_INSTALL_NET=0   # the CT is on the install network right now
 FINAL_NET0=""      # the CT's real net0, restored after the install network
@@ -425,7 +426,8 @@ FINAL_NET0=""      # the CT's real net0, restored after the install network
 ask_install_net() {
     say ""
     say "Install network: any bridge/VLAN with outbound internet. The container sits"
-    say "there only while packages install, keeps the same MAC, then moves back."
+    say "there only while packages install or the firmware catalogue refreshes, keeps"
+    say "the same MAC, then moves back."
     ask_net
     INST_BRIDGE=$NET_BRIDGE INST_VLAN=$NET_VLAN
     ask INST_IP "Install network IPv4 address in CIDR form, or 'dhcp'" dhcp valid_cidr
@@ -505,6 +507,14 @@ need_internet() {
                     fail "the container cannot reach the Debian mirror to install packages" ;;
         esac
     done
+}
+
+# Sensor firmware catalogue source (see fw_catalog.py): DNS + TCP 443 from the CT.
+fus_ok() { ct_exec timeout 6 bash -c '</dev/tcp/fw-update.ui.com/443' 2>/dev/null; }
+
+refresh_catalog_here() {  # on the network the CT is on now; never fatal
+    run_install --refresh-catalog keep && return 0
+    warn "firmware catalogue not refreshed; the previous one stays in use"
 }
 
 nvr_reachable() {  # ip -> checks TCP 22 and 7442 from inside the CT
@@ -661,6 +671,8 @@ do_new() {
     run_install --packages keep || fail "package install failed (see above)"
 
     if ((ON_INSTALL_NET)); then
+        phase "Firmware catalogue"
+        refresh_catalog_here
         phase "Moving to the Protect network"
         to_final_net
     fi
@@ -715,14 +727,15 @@ network_notes() {
     say "  - from the NVR to this container: TCP 443, 8381, 8571 and UDP 10001 (same VLAN: nothing to do)"
     [[ -n ${HA_URL:-} ]] && say "  - to Home Assistant: $HA_URL"
     say "  - from your admin machine to this container: TCP 8099 (admin UI)"
-    say "  - to the internet: HTTPS to fw-update.ui.com whenever Protect updates sensor firmware"
-    warn "Sensor firmware updates need HTTPS from this container to fw-update.ui.com."
-    say "  SuperBridge looks up the version of each image Protect pushes there. Blocked,"
-    say "  the sensor keeps its old version, and Protect pushes the same update again"
-    say "  every ~25 s and keeps reporting an update available. Either allow that host"
-    say "  permanently, or allow it while sensors update in Protect and block it again"
-    say "  after. Moving the container to another VLAN instead does not work: it changes"
-    say "  the gateway's IP and Protect loses it."
+    say "  - to the internet (optional): HTTPS to fw-update.ui.com, the sensor firmware catalogue"
+    say ""
+    say "Sensor firmware: SuperBridge names each image Protect pushes from a local copy"
+    say "of Ubiquiti's firmware catalogue. When Protect offers a sensor update newer"
+    say "than that copy, the sensor keeps its old version and Protect pushes the update"
+    say "again every ~25 s. Either allow HTTPS to fw-update.ui.com from this container,"
+    say "or re-run this script and choose Upgrade (same version is fine) whenever"
+    say "Protect shows a sensor update: it refreshes the catalogue, through a"
+    say "temporary install network if needed. Sensors already updated are fixed by it too."
     say "Apt updates also need internet; upgrades with new packages offer the"
     say "temporary install network again."
 }
@@ -798,10 +811,33 @@ do_upgrade() {
         say ""
         say "This version needs packages not yet installed: $missing"
         need_internet plan
-        if ((USE_INSTALL_NET)); then
-            [[ $FINAL_NET0 == *hwaddr=* ]] || fail "cannot read net0 of CT $CTID to restore it afterwards"
-            warn "the gateway drops off Protect while the container is on the install network (a minute or two)"
-        fi
+    fi
+
+    # The firmware catalogue names the images Protect pushes to sensors; this
+    # upgrade is how a Protect VLAN without internet gets a fresh one.
+    local catalog=direct pick
+    if ((USE_INSTALL_NET)); then
+        catalog=hop   # same trip as the packages
+    else
+        say ""
+        say "Checking fw-update.ui.com (sensor firmware catalogue)"
+        while ! fus_ok; do
+            say "  ✗ fw-update.ui.com:443 not reachable from the container"
+            choose pick "Refresh the sensor firmware catalogue" \
+                "via a temporary install network (gateway off Protect a minute or two)" \
+                "retry (after fixing the firewall or DNS)" \
+                "skip (Protect keeps re-pushing sensor updates newer than the catalogue)"
+            case $pick in
+                via*)  ask_install_net; catalog=hop; break ;;
+                retry*) ;;
+                *)     catalog=skip; break ;;
+            esac
+        done
+        [[ $catalog == direct ]] && say "  ✓ reachable; install.sh refreshes the catalogue"
+    fi
+    if ((USE_INSTALL_NET)); then
+        [[ $FINAL_NET0 == *hwaddr=* ]] || fail "cannot read net0 of CT $CTID to restore it afterwards"
+        warn "the gateway drops off Protect while the container is on the install network (a minute or two)"
     fi
 
     phase "Backup"
@@ -820,11 +856,22 @@ do_upgrade() {
         say "  backup $BACKUP_TGZ"
     fi
 
+    if ((USE_INSTALL_NET)); then
+        phase "Install network"
+        to_install_net
+    fi
     if [[ -n ${missing// } ]]; then
         phase "Installing packages"
-        if ((USE_INSTALL_NET)); then to_install_net; need_internet now; fi
+        ((USE_INSTALL_NET)) && need_internet now
         run_install --packages keep || fail "package install failed (see above)"
-        if ((ON_INSTALL_NET)); then to_final_net; fi
+    fi
+    if [[ $catalog == hop ]]; then
+        phase "Firmware catalogue"
+        refresh_catalog_here
+    fi
+    if ((ON_INSTALL_NET)); then
+        phase "Back to the Protect network"
+        to_final_net
     fi
 
     phase "Installing SuperBridge $SB_VERSION"

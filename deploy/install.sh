@@ -5,8 +5,11 @@
 #   install.sh --upgrade          replace code + units, keep identity and state
 #   install.sh --migrate-preview  print the env file a legacy upgrade would write
 #   install.sh --health           run the health check only
-#   install.sh --packages         install missing packages only (the one step needing internet)
+#   install.sh --packages         install missing packages only (needs internet)
 #   install.sh --missing-packages print the packages not yet installed
+#   install.sh --refresh-catalog  refresh the sensor firmware catalogue (needs fw-update.ui.com)
+#
+# --new and --upgrade also refresh the catalogue when fw-update.ui.com answers.
 #
 # Run from an unpacked bundle (src/, deploy/, VERSION side by side).
 #
@@ -78,7 +81,8 @@ missing_packages() {  # prints the packages that are not installed, one per line
     done
 }
 
-# The only step that needs the internet. Runtime needs none.
+# Needs the internet (Debian mirrors). At runtime only the firmware catalogue
+# does, and refresh_catalog can top it up whenever the internet is reachable.
 install_packages() {
     local missing=()
     mapfile -t missing < <(missing_packages)
@@ -91,6 +95,23 @@ install_packages() {
     else
         log "packages already installed"
     fi
+}
+
+# Sensor firmware catalogue (src/fw_catalog.py): md5 -> version of each USL
+# image, so a completed OTA can be named without the internet.
+fus_reachable() { timeout 4 bash -c 'exec 3<>/dev/tcp/fw-update.ui.com/443' 2>/dev/null; }
+
+refresh_catalog() {  # [optional]: skip quietly when unreachable, never fail
+    mkdir -p "$APP"
+    if [[ ${1:-} == optional ]] && ! fus_reachable; then
+        log "fw-update.ui.com unreachable: firmware catalogue not refreshed"
+        return 0
+    fi
+    if python3 "$BUNDLE/src/fw_catalog.py" refresh; then
+        return 0
+    fi
+    [[ ${1:-} == optional ]] && { log "firmware catalogue not refreshed (continuing)"; return 0; }
+    die "firmware catalogue refresh failed: the container needs HTTPS to fw-update.ui.com"
 }
 
 # ---------------------------------------------------------------- code + units
@@ -398,6 +419,7 @@ do_new() {
     [[ -n "${CONSOLE_IP:-}" ]] || die "CONSOLE_IP not given"
     install_packages
     install_code
+    refresh_catalog optional
     extract_protect_js
     new_identity
     ensure_cert
@@ -419,6 +441,7 @@ do_upgrade() {
     install_packages
     if ((legacy)); then migrate_legacy; fi   # before install_code overwrites the files it reads
     install_code
+    refresh_catalog optional
 
     local need=0
     js_selftest || need=1
@@ -447,10 +470,11 @@ main() {
         --upgrade) do_upgrade ;;
         --packages) install_packages ;;
         --missing-packages) missing_packages ;;
+        --refresh-catalog) refresh_catalog ;;
         --migrate-preview)
             if [[ -f "$ENV_FILE" ]]; then cat "$ENV_FILE"; else legacy_env; fi ;;
         --health) health upgrade ;;
-        *) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 1 ;;
+        *) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 1 ;;
     esac
     exit "$HEALTH_RC"
 }
