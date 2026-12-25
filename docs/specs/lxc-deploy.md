@@ -1,0 +1,224 @@
+# Spec: Proxmox LXC deploy script
+
+Status: draft for review · Target branch: `feature/lxc-deploy` → `dev`
+
+## Goal
+
+A single script, run as root on a Proxmox VE node, that:
+
+1. scans the cluster for existing SuperBridge installs and offers to **upgrade** one or **deploy new**;
+2. prompts for every site value (bridge, VLAN, IP, NVR, credentials) with sensible defaults;
+3. produces a working, adoptable SuperBridge LXC in one run ("once and done"), including the Protect JavaScript the handshake needs, pulled from the user's own NVR;
+4. writes a **sanitized** log that users can send in with bug reports.
+
+Out of scope here: Docker, the HA add-on, bare-metal/VM installs. The in-container installer is written to be reusable by those later (see [Structure](#structure)).
+
+## What a working install needs (from the live LXC, 2026-12-25)
+
+| Piece | Live host today | Deploy source |
+|---|---|---|
+| OS | Debian 13 (trixie) LXC | `pveam` template `debian-13-standard` |
+| Packages | python3, nodejs, python3-cryptography, python3-openssl, python3-nacl, python3-requests | apt inside the CT |
+| Code | `/opt/superbridge/*.py` | repo `src/` |
+| Units | 7 × `superbridge-*.service` | repo `deploy/` |
+| TLS identity | `cert.pem`/`key.pem`, self-signed `CN=USL Gateway`, **1-year expiry (Dec 2027)** | generated at install |
+| Gateway identity | MAC, advertise IP, GUID, device ID: **hardcoded** in `discovery_responder.py`, `ws_client.py`, and `/etc/default/superbridge-announce` | generated at install → `/etc/superbridge/superbridge.env` |
+| Console IP | hardcoded in `superbridge-ws.service` (`192.168.1.10`) and announce env | prompted |
+| Protect constants | `BRIDGE_HANDSHAKE_SALT`, `MAGIC_I`: **currently in source** | extracted from `service.js` → `protect_js.json` |
+| Protect JS | `kdf/` (`kdf_cli.js`, `mod999558_wrapped.js`, `mod552818_wrapped.js`), `crypto_helper/` (`e_func.js`, `mod*_body.js`) | **extracted from the NVR's** `/usr/share/unifi-protect/app/service.js` |
+| HA link | `ha_config.json` `{base_url, token}` | prompted (optional; can be set in the admin UI on :8099 later) |
+| Runtime state | `state.json`, `entity_map.json`, `lora_sensors.json`, `test_sensors.json`, `ha_disabled_devices.json`, `captures/` | created by services; **preserved on upgrade** |
+
+## Prerequisite code changes (same PR)
+
+These must land before or with the script, or two installs on one network collide and an IP change means editing Python.
+
+1. **Single identity/site file**: `/etc/superbridge/superbridge.env`, read by every service via `EnvironmentFile=`:
+   ```
+   CONSOLE_IP=        # NVR / Protect console
+   GATEWAY_IP=        # this CT's IP, advertised to Protect
+   GATEWAY_MAC=       # locally administered (02:…), also set as the CT's net0 hwaddr
+   GATEWAY_GUID=      # uuid4, generated once
+   DEVICE_ID=         # superbridge-<8 hex>, generated once
+   HOSTNAME_TAG="USL Gateway"
+   ANNOUNCE_INTERVAL=10
+   ```
+   - `discovery_responder.py`, `ws_client.py` and `announce.py` read these from the environment. The current constants become fallbacks only for local dev.
+   - `superbridge-ws.service` and `superbridge-announce.service` take their args from the env file. No IP stays in a unit.
+   - Audit every `src/*.py` for further identity constants (`https_responder.py`, `ws_listener.py`) as part of this change.
+2. **`VERSION`** file at the repo root (start at `0.1.0`). The installer copies it to `/opt/superbridge/VERSION` and into the CT description.
+3. **`lora_gateway.py` `BRIDGE_ID = str(uuid.uuid4())`** changes every restart. Confirm this is intended. If Protect ever keys on it, persist it in the env file instead.
+
+## Structure
+
+```
+deploy/
+  proxmox/superbridge-deploy.sh   # runs on the PVE node: scan, prompt, create/upgrade CT, log
+  install.sh                      # runs inside the CT (any Debian 13): packages, code, units, identity, extraction, health check
+  extract_protect_js.js           # node: pulls the two modules out of service.js and writes kdf/ + crypto_helper/
+  *.service                       # existing units, updated for superbridge.env
+```
+
+- The user runs **one** command: `superbridge-deploy.sh`.
+- It bundles `src/`, `deploy/` and `VERSION` from its own checkout into a tarball, `pct push`es it into the CT, and runs `install.sh` via `pct exec`.
+- `install.sh` is internal, but keeping it separate is what lets Docker and VM installs reuse it later.
+- **Distribution:** the repo is private, so for now the script runs from a checkout or tarball on the PVE node. Once public, a `curl … | bash` one-liner that fetches a tagged release tarball (see [Open questions](#open-questions)).
+
+## Flow
+
+### 0. Preflight (PVE node)
+
+- Must be root on a PVE node (`pveversion` present). Requires bash 5 and `pvesh`/`pct`/`pveam`.
+- Start the log ([Logging](#logging)). Record the script version, git commit if any, `pveversion -v | head -1`, node name and cluster name.
+- Do **not** install packages on the hypervisor. Anything extra (sshpass, node) runs inside the CT.
+
+### 1. Scan for existing installs
+
+- List every CT cluster-wide: `pvesh get /cluster/resources --type vm --output-format json`, filtered to `type == lxc`.
+- A CT is a SuperBridge install if:
+  - **tagged** `superbridge` (every CT this script creates gets the tag), or
+  - **legacy** (hand-built, like the current host): untagged, running on the **local** node, and `pct exec <id> -- test -f /opt/superbridge/lora_gateway.py` succeeds. Skip stopped untagged CTs; don't start anything to probe it.
+- For each match, show: CTID, node, name, status, IP, installed version (`/opt/superbridge/VERSION`, or `legacy`).
+- Menu: `[U]pgrade <CTID>` for each found install, `[N]ew deploy`, `[Q]uit`.
+- An install on **another node**:
+  - Upgrade runs over the cluster's root SSH (`ssh root@<node> pct …`). The bundle is copied with `scp` to `/tmp` on that node.
+  - If that SSH fails, tell the user to run the script on `<node>` and stop.
+
+### 2a. New deploy: prompts
+
+Every prompt shows a default in brackets, and the answer is validated before moving on. Secrets are read with `read -s` and never echoed.
+
+| Prompt | Default / source | Validation |
+|---|---|---|
+| CTID | `pvesh get /cluster/nextid` | free cluster-wide |
+| Hostname | `superbridge` | RFC 1123 |
+| Target node | local node | (v1: local node only for new deploys) |
+| Rootfs storage | first `pvesm status --content rootdir` entry | listed |
+| Disk / cores / RAM | 4 GB / 1 / 512 MB | integers |
+| Template storage | first with `vztmpl` content | listed. If no Debian 13 template is present, `pveam update` and download it after confirming |
+| **Bridge** | list from `ip -br link show type bridge`, plus SDN vnets from `pvesh get /cluster/sdn/vnets` if present | must exist |
+| **VLAN tag** | none | blank or 1–4094. Not offered for SDN vnets (they carry their own tag) |
+| **IP** | static recommended | `CIDR` + gateway, or `dhcp`. With DHCP, warn that Protect is told this IP and a lease change breaks the link, so a reservation is needed |
+| DNS server | the PVE host's | optional |
+| **NVR IP** | — | ping, then TCP 22 and 7442 reachable *from the CT* (checked after creation; on failure, offer to re-enter) |
+| **NVR SSH user** | `root` | |
+| **NVR SSH password** | — (hidden) | verified by a test login from the CT |
+| HA URL | blank = skip | `GET /api/` returns 200 with the token |
+| HA long-lived token | — (hidden) | as above |
+| CT root password | random, shown once at the end | or the path to an SSH public key |
+
+- Then show a summary of every answer, with secrets shown as `••••`, and ask for confirmation before changing anything.
+- Unprivileged CT, `onboot=1`, `features: nesting=0`.
+- `net0 hwaddr` is set to the generated `GATEWAY_MAC`, so ARP and the announced MAC agree. Today they differ (`be:24:11:…` vs `02:00:00:53:42:f5`) and it works, but matching them is the realistic choice.
+
+### 2b. New deploy: execution
+
+1. `pct create` with the answers, `--tags superbridge`, and a description of `SuperBridge <version>, deployed <date> by superbridge-deploy.sh`. Then `pct start` and wait for network: poll `pct exec … ip -4 addr` and a ping to the gateway, with a 60 s timeout.
+2. If DHCP, read the leased IP. It becomes `GATEWAY_IP`.
+3. Push the bundle and run `install.sh --new` inside the CT.
+   - Pass the answers through an env file that is pushed to `/root/.superbridge-install.env` (mode 600) and deleted on exit, **not** on the command line, so secrets never appear in `ps`, the shell trace or the log.
+4. `install.sh --new`:
+   1. `apt-get install -y python3 nodejs python3-cryptography python3-openssl python3-nacl python3-requests sshpass openssh-client`.
+   2. Copy the code to `/opt/superbridge/`, the units to `/etc/systemd/system/`, and write `VERSION`.
+   3. Generate the identity: `GATEWAY_MAC` (02:xx random), `GATEWAY_GUID` (uuid4) and `DEVICE_ID`. Write `/etc/superbridge/superbridge.env` (mode 644, no secrets).
+   4. Generate the TLS cert: `openssl req -x509 -newkey rsa:2048 -nodes -subj "/CN=USL Gateway" -days 3650`. That's 10 years rather than the current 1, so nobody hits a silent expiry.
+   5. **Extract the Protect JS** ([below](#protect-javascript-extraction)).
+   6. If HA answers were given, write `ha_config.json` (mode 600).
+   7. `systemctl daemon-reload && systemctl enable --now superbridge-*`.
+   8. Run the health check ([below](#health-check)).
+5. Print the result:
+   - CT ID and IP;
+   - the admin UI URL `http://<ip>:8099`;
+   - "In Protect → Devices, adopt **USL Gateway**";
+   - the CT root password if it was generated;
+   - the log path.
+
+### 3. Upgrade
+
+1. Read the installed version. Show `installed → new`, and warn on a downgrade.
+2. **Snapshot** with `pct snapshot <id> pre-superbridge-<new-version>` when the storage supports it. Otherwise, after warning, back up to `/opt/superbridge/backups/<ts>.tar.gz` (everything except `captures/` and `backups/`).
+3. Push the bundle, then run `install.sh --upgrade`:
+   - replaces `*.py`, the units and `VERSION`;
+   - **never touches** the identity, cert/key, `ha_config.json`, `state.json`, `entity_map.json`, `lora_sensors.json`, `test_sensors.json`, `ha_disabled_devices.json`, `captures/`, `kdf/` or `crypto_helper/`.
+4. **Legacy migration**: when there is no `/etc/superbridge/superbridge.env`, build it from:
+   - `/etc/default/superbridge-announce`, if present;
+   - otherwise the constants in the installed `discovery_responder.py` and `ws_client.py` (MAC, IP, GUID) and the console IP in the installed `superbridge-ws.service`.
+
+   Show the migrated values and ask for confirmation. Preserving the identity is what keeps Protect's adoption and every adopted sensor intact.
+5. Protect JS:
+   - re-extract automatically if `kdf/` or `crypto_helper/` is missing or fails its self-test;
+   - otherwise ask "Re-extract from NVR? [y/N]", which needs the NVR password.
+6. `systemctl daemon-reload`, restart every unit, then run the health check.
+7. If the health check fails, offer a **rollback** (`pct rollback` to the snapshot, or restore the tarball). Show the failing check either way.
+8. After a successful upgrade, keep the snapshot and tell the user how to delete it.
+9. Remove the hand-deploy leftovers (`*.bak-*`, `bak/`) only after confirmation.
+
+## Protect JavaScript extraction
+
+The handshake calls two webpack modules from Protect's `service.js` as Node oracles. They are copied from the user's own install and never leave their network.
+
+- **Where:** inside the CT, never on the PVE host.
+  - `sshpass -e` uses the `SSHPASS` env var, so the password is not in argv.
+  - `StrictHostKeyChecking=accept-new`. Log the NVR host-key fingerprint (it is not secret).
+- **What:** `scp` `/usr/share/unifi-protect/app/service.js` (≈12 MB) to `/tmp` in the CT. Also record the Protect version via `dpkg-query -W unifi-protect` over the same SSH.
+- **How:** `node extract_protect_js.js /tmp/service.js /opt/superbridge`.
+  - **Locate.** Modules are method-shorthand entries in the bundle, e.g. `,999558(e,t){"use strict";…`.
+    - Try the known IDs first (`999558` for the KDF and `552818` for its helper, as of Protect 7.4.119).
+    - If they're absent, because IDs change between Protect builds, fall back to the anchor: find `getLogger)("devices.bridges")`, then take the `r(NNNNNN)` requires immediately before it: `l=…(r(999558)),g=r(564403),f=o(r(552818)),h=(0,p.getLogger)("devices.bridges")`.
+  - **Cut.** Find the module's end without a JS parser dependency: from the start offset, walk each subsequent `}`. The first slice that compiles with `new vm.Script("({" + slice + "})")` is the module (compiled only, never run).
+  - **Write** the same files the live host uses: `kdf/kdf_cli.js`, `kdf/mod999558_wrapped.js`, `kdf/mod552818_wrapped.js`, `crypto_helper/e_func.js` and `crypto_helper/mod*_body.js`.
+    - The wrapper and CLI templates live in `extract_protect_js.js`. They are our code and contain no Ubiquiti code.
+    - The file names keep the module IDs the code expects, whatever the real IDs were. The real IDs go in `/opt/superbridge/protect_js.json` with the Protect version and the `service.js` sha256.
+  - **Self-test.** `kdf_cli.js` must return a 32-byte key for a fixed input, and `e_func.js` must return output of the expected length.
+- **Cleanup:** delete `/tmp/service.js` in an `EXIT` trap, success or failure.
+- On failure, stop with a clear message, the Protect version and the step that failed. The install is useless without these files.
+
+## Health check
+
+All of these must pass within 60 s of start. Each one logs ✓ or ✗.
+
+- All 7 `superbridge-*` units are `active`.
+- Listening: TCP 443, 8381, 8571 and 8099; TCP 127.0.0.1:8572; UDP 10001.
+- `superbridge-ws` has an established TCP connection to `CONSOLE_IP:7442`.
+- The Protect JS self-test passes.
+- If HA was configured, `GET <base_url>/api/` returns 200.
+
+On a new deploy, failing the WS check alone is a warning, not a failure: the CT is fine and Protect may just not be reachable yet.
+
+## Logging
+
+- **Where:** on the PVE node, `/var/log/superbridge-deploy/<YYYYmmdd-HHMMSS>-<ctid>.log`, mode 600. Its path is printed at the start and the end.
+- **What:** every prompt and answer (secrets masked), every command run and its exit code, the stdout/stderr of `pct` and `install.sh` (streamed back), the health-check results, and the timestamps of each phase.
+- **Header:** script version and commit; PVE version; node; mode (new/upgrade); template; Protect version; CT config (`pct config`, secrets masked).
+- **Sanitizing.** Every secret the script handles goes into a `SECRETS` array the moment it is read: NVR password, HA token, CT root password. Everything bound for the log passes through a filter.
+  - The filter replaces each secret value with `<redacted:name>`.
+  - It also catches generic patterns: `Authorization: Bearer …`, JWT-shaped strings (`eyJ…\.…\.…`) and `-----BEGIN … KEY-----` blocks.
+  - Secrets never appear on a command line. They travel by env file or stdin, so the bash trace never contains them.
+  - **Kept:** private IPs, MACs, hostnames, CTIDs. They're what makes a bug report useful, and the user can read the log before sending it.
+- On any failure (an `ERR` trap), log the failing command, line number and exit code. Print "Deploy failed. Send `<log path>` with your bug report".
+  - On a **new** deploy, offer to destroy the half-built CT.
+  - On an **upgrade**, offer the rollback.
+
+## Idempotency and re-runs
+
+- Every step checks before it acts: template already present, CT already exists, packages already installed, identity already generated (never regenerated).
+- If a new deploy dies partway and the user keeps the CT, re-running the script finds it (it's tagged) and offers **Upgrade**, which completes the install.
+- `install.sh` refuses `--new` when `/etc/superbridge/superbridge.env` exists.
+
+## Testing
+
+- `shellcheck` on both scripts.
+- `extract_protect_js.js`: run against the NVR's real `service.js`. The output must be byte-identical (after wrapping) to the live host's `kdf/` and `crypto_helper/`. Also run it against a copy with the IDs renamed, to exercise the anchor fallback.
+- Fresh deploy on the cluster into a test VLAN. Adopt in Protect and confirm the test sensors come up.
+- Upgrade of the current hand-built CT (192.168.1.20, legacy path).
+  - It must keep adoption and every adopted sensor: Protect shows no re-adopt and no sensor offline beyond the restart.
+  - Take a manual `pct snapshot` before the first run.
+- Failure paths: wrong NVR password, unreachable NVR, killed mid-install then re-run, failed health check → rollback.
+- Log review: grep the log of every test run for each secret value used. There must be zero hits.
+
+## Decisions (2026-12-25)
+
+1. **Distribution.** The repo stays private until the owner decides otherwise, so the script runs from a checkout on the PVE node. A public `curl … | bash` path comes later.
+2. **MAC.** New deploys set `net0 hwaddr = GATEWAY_MAC`. The legacy upgrade **leaves the existing CT's hwaddr alone**: changing an adopted gateway's MAC is risk with no proven benefit. Revisit if Protect ever objects to the mismatch.
+3. **Cert on upgrade.** Untested, so the upgrade keeps the existing cert. New deploys get 10 years. A separate, deliberate test will decide whether an adopted gateway can have its cert rotated.
+4. **No Ubiquiti-derived content in the repo.** `BRIDGE_HANDSHAKE_SALT` (`bridge_handshake.py`) and `MAGIC_I` (`ws_listener.py`) are extracted from `service.js` at install time along with the JS. They are written to `/opt/superbridge/protect_js.json`, and the code reads them from there. Both are already in git history, so the history must be rewritten before the repo goes public.
