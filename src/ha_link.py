@@ -19,7 +19,6 @@ HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
 ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
 
 POLL_SECONDS = 2
-HEARTBEAT_SECONDS = 300  # matches the REPORT_INTERVAL the sensor reports
 
 # Locally administered (bit 1 of the first octet), "S" for SuperBridge,
 # then the device's 8-hex-digit id: stable across restarts and renames.
@@ -90,8 +89,39 @@ def _fetch(cfg, entity_id):
     return obj["state"], obj.get("attributes", {})
 
 
-def _fetch_state(cfg, entity_id):
-    return _fetch(cfg, entity_id)[0]
+# Roles that make a sensor what it is. A sensor goes offline in Protect when
+# every one of its mapped defining roles is unavailable: a real sensor whose
+# sensing has died stops reporting. Other roles (tamper, battery, button,
+# faults) hold their last good value instead.
+DEFINING_ROLES = {
+    44692: ("primary",),                                   # contact
+    44707: ("primary",),                                   # motion
+    44694: ("primary", "co"),                              # smoke, CO
+    44690: ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
+}
+UNAVAILABLE = (None, "unavailable", "unknown")
+
+
+class _Reader:
+    """Fetches a device's role entities, noting which roles HA has no value
+    for: state unavailable or unknown, or the entity missing (404)."""
+
+    def __init__(self, cfg):
+        self.cfg, self.mapped, self.down = cfg, set(), set()
+
+    def fetch(self, role, entity_id):
+        """(state, attributes), or (None, {}) when unavailable."""
+        self.mapped.add(role)
+        try:
+            state, attrs = _fetch(self.cfg, entity_id)
+        except urllib.error.HTTPError as e:
+            if e.code != 404:
+                raise
+            state, attrs = None, {}
+        if state in UNAVAILABLE:
+            self.down.add(role)
+            return None, {}
+        return state, attrs
 
 
 def _role_entity(roles, role):
@@ -99,10 +129,18 @@ def _role_entity(roles, role):
     return e if e and not e.startswith("__") else None
 
 
+def device_online(sysid, mapped, down):
+    """False when every mapped defining role is unavailable."""
+    defining = [r for r in DEFINING_ROLES.get(sysid, ()) if r in mapped]
+    return not defining or any(r not in down for r in defining)
+
+
 def read_device_state(cfg, device):
-    """Sensor-state fields from HA. Roles whose entity is missing,
-    unavailable or unknown are left out so the last good value stays."""
+    """(fields, online) from HA. Roles whose entity is missing, unavailable
+    or unknown are left out of fields so the last good value stays; online
+    is False when all of the device's defining roles are."""
     roles, fields, sysid = device["roles"], {}, device["sysid"]
+    r = _Reader(cfg)
     binary = {44692: (("primary", "entry_open"), ("tamper", "tamper")),
               44707: (("primary", "motion"), ("tamper", "tamper")),
               44690: (("primary", "leak"), ("leak_ext", "leak_ext")),
@@ -113,7 +151,7 @@ def read_device_state(cfg, device):
     for role, field in binary:
         e = _role_entity(roles, role)
         if e:
-            s = _fetch_state(cfg, e)
+            s, _ = r.fetch(role, e)
             if s in ("on", "off"):
                 fields[field] = s == "on"
     if sysid == 44694:
@@ -122,23 +160,23 @@ def read_device_state(cfg, device):
         co_e = _role_entity(roles, "co")
         e = _role_entity(roles, "primary")
         if e:
-            s, attrs = _fetch(cfg, e)
+            s, attrs = r.fetch("primary", e)
             if s in ("on", "off"):
                 co = not co_e and attrs.get("device_class") in ("carbon_monoxide", "gas")
                 fields["co" if co else "smoke"] = s == "on"
         if co_e:
-            s = _fetch_state(cfg, co_e)
+            s, _ = r.fetch("co", co_e)
             if s in ("on", "off"):
                 fields["co"] = s == "on"
     e = _role_entity(roles, "temperature") if sysid == 44690 else None
     if e:
-        s, attrs = _fetch(cfg, e)
+        s, attrs = r.fetch("temperature", e)
         try:
             t = float(s)
             if attrs.get("unit_of_measurement") == "\u00b0F":
                 t = (t - 32) * 5 / 9
             fields["temp"] = round(t, 2)
-        except ValueError:
+        except (TypeError, ValueError):
             pass
     numeric = {44690: (("humidity", "humidity", 0, 100),
                        ("illuminance", "light", 0, 65535))}.get(sysid, ())
@@ -146,35 +184,37 @@ def read_device_state(cfg, device):
         e = _role_entity(roles, role)
         if e:
             try:
-                fields[field] = max(lo, min(hi, round(float(_fetch_state(cfg, e)))))
+                fields[field] = max(lo, min(hi, round(float(r.fetch(role, e)[0]))))
             except (TypeError, ValueError):
                 pass
     e = _role_entity(roles, "button") if sysid == 44692 else None
     if e:
-        s = _fetch_state(cfg, e)
-        if s not in (None, "unavailable", "unknown"):
+        s, _ = r.fetch("button", e)
+        if s is not None:
             fields["button_state"] = s
     e = _role_entity(roles, "battery")
     if e:
-        s = _fetch_state(cfg, e)
+        s, _ = r.fetch("battery", e)
         try:
             fields["battery"] = max(0, min(100, round(float(s))))
-        except ValueError:
+        except (TypeError, ValueError):
             pass
-    return fields
+    return fields, device_online(sysid, r.mapped, r.down), sorted(r.down)
 
 
 class HALink:
     """Polls HA for every linked device; calls on_change(mac, fields) with
-    the fields that changed, and on_heartbeat(mac) every HEARTBEAT_SECONDS.
+    the fields that changed, and on_availability(mac, online) when a device
+    goes offline or comes back: all its defining entities unavailable, or HA
+    unreachable. Periodic reports are lora_gateway's job.
     current(mac) returns the sensor's stored state, so a restart doesn't
     re-push values Protect already has."""
 
-    def __init__(self, current, on_change, on_heartbeat, log):
-        self.current, self.on_change, self.on_heartbeat, self.log = (
-            current, on_change, on_heartbeat, log)
+    def __init__(self, current, on_change, on_availability, log):
+        self.current, self.on_change, self.on_availability, self.log = (
+            current, on_change, on_availability, log)
         self._errors = {}
-        self._last_beat = {}
+        self._online = {}
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -191,19 +231,23 @@ class HALink:
         cfg = _load_json(HA_CONFIG_FILE, {})
         if not cfg.get("base_url") or not cfg.get("token"):
             return
-        now = time.monotonic()
         for dev in linked_devices():
             mac = dev["mac"]
             try:
-                fields = read_device_state(cfg, dev)
+                fields, online, down = read_device_state(cfg, dev)
             except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+                # HA unreachable (or refusing us): nothing this sensor would
+                # report is real, so it goes offline.
                 if self._errors.get(mac) != repr(e):
                     self.log(f"  ha_link: {dev['name']} [{mac}] HA read failed: {e!r}")
                     self._errors[mac] = repr(e)
+                self._set_online(dev, False, f"HA read failed: {e!r}")
                 continue
             if mac in self._errors:
                 self.log(f"  ha_link: {dev['name']} [{mac}] HA read recovered")
                 del self._errors[mac]
+            # Fields first, so a sensor coming back reports current values.
+            # Changes while offline are stored but not pushed.
             stored = self.current(mac)
             changed = {k: v for k, v in fields.items() if stored.get(k) != v}
             if "button_state" in changed and stored.get("button_state") is not None:
@@ -214,7 +258,15 @@ class HALink:
             if changed:
                 self.log(f"  ha_link: {dev['name']} [{mac}] changed {changed}")
                 self.on_change(mac, changed)
-                self._last_beat[mac] = now
-            elif now - self._last_beat.get(mac, now - HEARTBEAT_SECONDS) >= HEARTBEAT_SECONDS:
-                self.on_heartbeat(mac)
-                self._last_beat[mac] = now
+            self._set_online(dev, online, f"unavailable roles {down}" if down else "")
+
+    def _set_online(self, dev, online, why):
+        mac = dev["mac"]
+        if self._online.get(mac, True) == online:
+            self._online[mac] = online
+            return
+        self._online[mac] = online
+        self.log(f"  ha_link: {dev['name']} [{mac}] "
+                 + (f"OFFLINE ({why}): reports stop, Protect marks it offline "
+                    "after 3 report intervals" if not online else "back ONLINE"))
+        self.on_availability(mac, online)

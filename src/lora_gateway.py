@@ -459,20 +459,86 @@ def _battery_low(entry):
     return bool(low)
 
 
+# Sensor configuration Protect writes with PROPERTY_SET (service.js
+# buildSensorConfigProperties / applyDeviceDefaults) and that a real sensor
+# acts on. Each detection or reading property has a config property whose
+# flags bit0 switches it on or off: byte 0, or the last byte for the
+# threshold configs. Protect sets them from the sensor's settings: ENTRY_CONFIG on only
+# for a door or window mount, MOTION_CONFIG from motionSettings and the arm
+# schedule (enable + sensitivity), LEAK_CONFIG per channel, TAMPER_CONFIG
+# always on (LORA_DESIRED_TAMPER_ENABLED). A disabled detector senses nothing,
+# so it reports "not detected"; a disabled reading is left out of reports.
+CONFIG_OF = {
+    PROP_ENTRY_DETECTED: PROP_ENTRY_CONFIG, PROP_TAMPER_DETECTED: PROP_TAMPER_CONFIG,
+    PROP_MOTION_DETECTED: PROP_MOTION_CONFIG, PROP_LEAK_DETECTED: PROP_LEAK_CONFIG,
+    PROP_TEMPERATURE: PROP_TEMPERATURE_CONFIG, PROP_HUMIDITY: PROP_HUMIDITY_CONFIG,
+    PROP_AMBIENT_LIGHT: PROP_AMBIENT_LIGHT_CONFIG,
+}
+READING_PROPS = (PROP_TEMPERATURE, PROP_HUMIDITY, PROP_AMBIENT_LIGHT)
+# Threshold configs: lo, hi, flags (bit0 sensor, bit1 lo, bit2 hi enabled);
+# the struct format and the divisor to natural units.
+THRESHOLD_FORMATS = {PROP_TEMPERATURE_CONFIG: (">hhB", 100),
+                     PROP_HUMIDITY_CONFIG: (">BBB", 1),
+                     PROP_AMBIENT_LIGHT_CONFIG: (">HHB", 1)}
+DEFAULT_REPORT_INTERVAL = 300  # applyDeviceDefaults updateInterval
+MIN_REPORT_INTERVAL = 10
+
+
+def _stored_prop(entry, prop_id, channel=0):
+    v = entry.get("props", {}).get(str(prop_id) if channel == 0 else f"{prop_id}.{channel}")
+    return bytes.fromhex(v) if v else None
+
+
+def _detection_enabled(entry, prop_id, channel=0):
+    cfg = CONFIG_OF.get(prop_id)
+    raw = _stored_prop(entry, cfg, channel) if cfg else None
+    if raw is None:
+        return True  # never configured: the sensor's own default is on
+    return bool(raw[-1 if cfg in THRESHOLD_FORMATS else 0] & 0x01)
+
+
+def _threshold_flags(entry, reading_pid, value):
+    """A reading's flags byte as the sensor evaluates it against the
+    thresholds Protect set: bit0 below low, bit1 above high (module 192795
+    decodeTemperatureProperty etc.)."""
+    cfg = CONFIG_OF[reading_pid]
+    raw = _stored_prop(entry, cfg)
+    if raw is None:
+        return 0
+    fmt, scale = THRESHOLD_FORMATS[cfg]
+    lo, hi, flags = struct.unpack(fmt, raw)
+    if not flags & 0x01:
+        return 0
+    return ((0x01 if flags & 0x02 and value < lo / scale else 0) |
+            (0x02 if flags & 0x04 and value > hi / scale else 0))
+
+
+def report_interval(mac):
+    """Seconds between full reports: the REPORT_INTERVAL Protect last wrote.
+    Protect marks the sensor offline after 3 intervals without a message
+    (getTimeoutForDevice, LORA_DEVICE_MAX_SKIPPED_WAKEUPS)."""
+    raw = _stored_prop(_load_sensors().get(_norm_mac(mac), {}), PROP_REPORT_INTERVAL)
+    interval = struct.unpack(">H", raw)[0] if raw else DEFAULT_REPORT_INTERVAL
+    return max(MIN_REPORT_INTERVAL, interval)
+
+
 def _default_property_value(mac, prop_id, channel=0):
     """Current value bytes for a property, ground-truthed layouts from
     service.js module 192795's decoders."""
     import time
     entry = _load_sensors().get(_norm_mac(mac), {})
-    stored = entry.get("props", {}).get(str(prop_id) if channel == 0 else f"{prop_id}.{channel}")
+    stored = _stored_prop(entry, prop_id, channel)
     if stored is not None:
-        return bytes.fromhex(stored)
+        return stored
+    on = _detection_enabled(entry, prop_id, channel)
     if prop_id == PROP_LEAK_DETECTED:
-        return bytes([1 if entry.get("leak_ext" if channel else "leak") else 0])
+        return bytes([1 if on and entry.get("leak_ext" if channel else "leak") else 0])
     if prop_id == PROP_TEMPERATURE:
-        return struct.pack(">hB", round(float(entry.get("temp", 21.0)) * 100), 0)
+        t = float(entry.get("temp", 21.0))
+        return struct.pack(">hB", round(t * 100), _threshold_flags(entry, prop_id, t))
     if prop_id == PROP_HUMIDITY:
-        return struct.pack(">BB", max(0, min(100, int(entry.get("humidity", 45)))), 0)
+        h = max(0, min(100, int(entry.get("humidity", 45))))
+        return struct.pack(">BB", h, _threshold_flags(entry, prop_id, h))
     if prop_id == PROP_TEMPERATURE_CONFIG:
         return struct.pack(">hhB", -2000, 4000, 0x01)  # SENSOR_TYPES range -20..40, sensor on
     if prop_id == PROP_HUMIDITY_CONFIG:
@@ -481,7 +547,7 @@ def _default_property_value(mac, prop_id, channel=0):
         return bytes([0x01])
     if prop_id == PROP_MOTION_DETECTED:
         # Protect: pir = timestamp != 0. 0 while clear, the onset time while active.
-        return struct.pack(">I", int(entry.get("motion_at", 0)) if entry.get("motion") else 0)
+        return struct.pack(">I", int(entry.get("motion_at", 0)) if on and entry.get("motion") else 0)
     if prop_id == PROP_MOTION_CONFIG:
         return bytes([0x01, int(entry.get("motion_sensitivity", 50))])
     if prop_id == PROP_SMOKE_STATUS:
@@ -500,17 +566,18 @@ def _default_property_value(mac, prop_id, channel=0):
         pct = max(0, min(100, int(entry.get("battery", 100))))
         return struct.pack(">BHB", pct, 3000, 1 if _battery_low(entry) else 0)
     if prop_id == PROP_REPORT_INTERVAL:
-        return struct.pack(">H", 300)
+        return struct.pack(">H", DEFAULT_REPORT_INTERVAL)
     if prop_id == PROP_ENTRY_DETECTED:
-        return bytes([1 if entry.get("entry_open") else 0])
+        return bytes([1 if on and entry.get("entry_open") else 0])
     if prop_id in (PROP_ENTRY_CONFIG, PROP_TAMPER_CONFIG):
         return bytes([0x01])  # bit0 enabled
     if prop_id == PROP_FIRMWARE_VERSION:
         return struct.pack(">HHHI", *sensor_fw_version(mac))
     if prop_id == PROP_TAMPER_DETECTED:
-        return bytes([1 if entry.get("tamper") else 0])
+        return bytes([1 if on and entry.get("tamper") else 0])
     if prop_id == PROP_AMBIENT_LIGHT:
-        return struct.pack(">HB", max(0, min(65535, int(entry.get("light", 100)))), 0)
+        lux = max(0, min(65535, int(entry.get("light", 100))))
+        return struct.pack(">HB", lux, _threshold_flags(entry, prop_id, lux))
     if prop_id == PROP_AMBIENT_LIGHT_CONFIG:
         return struct.pack(">HHB", 0, 65535, 0x01)
     if prop_id == PROP_BUTTON_PRESSED:
@@ -940,14 +1007,29 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                             echo.append((PROP_SMOKE_STATUS, 0, _default_property_value(mac, PROP_SMOKE_STATUS)))
                         if smoke.get("smoke_testing"):
                             threading.Timer(SMOKE_TEST_SECONDS, _end_smoke_test, args=(mac,)).start()
+                        # A real sensor applies new config at once: a detector
+                        # or reading switched on reports its current state, a
+                        # new threshold re-evaluates the reading's flags.
+                        set_cfgs = {pid for pid, _, _ in props}
+                        affected = [d for d, c in CONFIG_OF.items()
+                                    if c in set_cfgs and d in sensor_profile(_sensor_sysid(mac))["props"]]
+                        if affected and sensor_online(mac):
+                            threading.Timer(1, push_property_report,
+                                            args=(mac, [PROP_UPTIME] + affected)).start()
                         resp = encode_property_report(msg_tag, echo)
                         log(f"  [{peer}] LORA: PROPERTY_SET tag={msg_tag} "
                             f"{[(p, c, v.hex()) for p, c, v in props]} -> echo PROPERTY_REPORT")
-                    sendmessage_reply_event = {
-                        "mac": _colon_mac(params.get("mac")),
-                        "data": resp.hex(),
-                        "signal": {"rssi": -60, "snr": 10},
-                    }
+                    if not sensor_online(mac):
+                        # A dead sensor is silent. A PROPERTY_SET is still
+                        # kept above, so the setting applies when it returns.
+                        log(f"  [{peer}] LORA: {_norm_mac(mac)} is offline (HA entities "
+                            f"unavailable), reply withheld")
+                    else:
+                        sendmessage_reply_event = {
+                            "mac": _colon_mac(params.get("mac")),
+                            "data": resp.hex(),
+                            "signal": {"rssi": -60, "snr": 10},
+                        }
                 else:
                     log(f"  [{peer}] LORA: unhandled messageId={msg_id} tag={msg_tag}, "
                         f"ack-only (no messageReceived event sent)")
@@ -1076,9 +1158,14 @@ def push_property_report(mac, prop_ids=None):
     authorised link that holds it. Returns the peer, or None."""
     mac = _norm_mac(mac)
     channels = sensor_profile(_sensor_sysid(mac))["props"]
+    wanted = prop_ids or state_report_props(mac)
+    full = set(state_report_props(mac)) <= set(wanted)
+    entry = _load_sensors().get(mac, {})
+    # A reading switched off in Protect is not measured, so not reported.
     props = [(pid, ch, _default_property_value(mac, pid, ch))
-             for pid in (prop_ids or state_report_props(mac))
-             for ch in range(channels.get(pid, 1))]
+             for pid in wanted
+             for ch in range(channels.get(pid, 1))
+             if pid not in READING_PROPS or _detection_enabled(entry, pid, ch)]
     report = encode_property_report(0, props)
     frame = build_event_frame("messageReceived", {
         "mac": _colon_mac(mac),
@@ -1094,8 +1181,73 @@ def push_property_report(mac, prop_ids=None):
             f"(not added, or moved to another gateway), report dropped")
         return None
     link["queue"].put(frame)
+    if full:
+        _last_full_report[mac] = time.monotonic()
     log(f"  push {mac} -> {link['peer']}: PROPERTY_REPORT tag=0 {report.hex()}")
     return link["peer"]
+
+
+_last_full_report = {}
+HEARTBEAT_CHECK_S = 5
+
+# HA-linked sensors whose defining entities are all unavailable, or whose HA
+# can't be reached (ha_link decides). They send nothing, so Protect marks them
+# offline after 3 report intervals, as it would a dead sensor.
+_offline = set()
+
+
+def sensor_online(mac):
+    return _norm_mac(mac) not in _offline
+
+
+def _on_ha_availability(mac, online):
+    mac = _norm_mac(mac)
+    if online:
+        _offline.discard(mac)
+        # Back: report current state at once rather than at the next interval.
+        _last_full_report.pop(mac, None)
+    else:
+        _offline.add(mac)
+HEARTBEAT_RETRY_S = 30
+
+
+def _report_props_snapshot(mac):
+    """What an unsolicited report would carry for each state property, for
+    telling which ones a state change actually moved. A reading counts only
+    by its threshold flags: a real sensor sends analog values on its report
+    interval and reports early only when a threshold is crossed."""
+    channels = sensor_profile(_sensor_sysid(mac))["props"]
+    snap = {}
+    for pid in state_report_props(mac):
+        if pid == PROP_UPTIME:
+            continue
+        for ch in range(channels.get(pid, 1)):
+            v = _default_property_value(mac, pid, ch)
+            snap[(pid, ch)] = v[-1:] if pid in READING_PROPS else v
+    return snap
+
+
+def _heartbeat_loop():
+    """Every adopted sensor sends its full state once per REPORT_INTERVAL,
+    the interval Protect configured (default 300 s). Protect's WebSocket pings
+    only keep the gateway link alive; without these reports Protect marks a
+    sensor offline after 3 intervals. Covers HA-linked and test sensors."""
+    while True:
+        time.sleep(HEARTBEAT_CHECK_S)
+        try:
+            now = time.monotonic()
+            for dev in all_sensors():
+                mac = dev["mac"]
+                if not sensor_adopted(mac) or not sensor_online(mac):
+                    continue
+                interval = report_interval(mac)
+                if now - _last_full_report.get(mac, float("-inf")) >= interval:
+                    if push_property_report(mac) is None:
+                        # Not held yet (link still coming up after a
+                        # restart): try again shortly, not every check.
+                        _last_full_report[mac] = now - interval + HEARTBEAT_RETRY_S
+        except Exception as e:
+            log(f"  heartbeat error: {e!r}")
 
 
 ANNOUNCE_POLL_S = 3
@@ -1146,7 +1298,7 @@ CONTROL_FIELDS = {
     "smoke_fault": bool, "co_fault": bool, "smoke_clean": bool, "smoke_eol": bool,
     "light": int, "button": bool,
 }
-SMOKE_TEST_SECONDS = 10
+SMOKE_TEST_SECONDS = 15
 
 
 def apply_sensor_fields(mac, fields):
@@ -1155,19 +1307,24 @@ def apply_sensor_fields(mac, fields):
     the instant of a button press. Returns the properties to push."""
     fields = dict(fields)
     entry = _load_sensors().get(_norm_mac(mac), {})
-    push = state_report_props(mac)
+    before = _report_props_snapshot(mac)
+    push = []
     if fields.pop("button", False):
         # Seconds since the sensor booted, strictly increasing so Protect
         # never drops it as a resend.
         up = int(time.time() - entry.get("booted_at", _START or time.time()))
         fields["button_at"] = max(up, int(entry.get("button_at", 0)) + 1)
-        push = push + [PROP_BUTTON_PRESSED]
+        push = [PROP_BUTTON_PRESSED]
     if fields.get("motion") and not entry.get("motion"):
         fields["motion_at"] = int(time.time())
     if ("smoke" in fields or "co" in fields) and not (
             fields.get("smoke", entry.get("smoke")) or fields.get("co", entry.get("co"))):
         fields["alarm_silenced"] = False
     set_sensor_state(mac, **fields)
+    after = _report_props_snapshot(mac)
+    moved = sorted({pid for key, pid in ((k, k[0]) for k in after) if before.get(key) != after[key]})
+    if moved or push:
+        push = [PROP_UPTIME] + moved + push
     return push
 
 
@@ -1207,7 +1364,16 @@ class _ControlHandler(BaseHTTPRequestHandler):
             fields = {k: CONTROL_FIELDS[k](v) for k, v in body.items() if k in CONTROL_FIELDS}
         except (ValueError, TypeError) as e:
             return self._reply(400, {"error": str(e)})
+        # No fields: send a full report now. Otherwise only what a real
+        # sensor would send at once (events, battery, threshold crossings);
+        # analog changes wait for the next interval report.
         push = apply_sensor_fields(mac, fields) if fields else None
+        if not sensor_online(mac):
+            return self._reply(503, {"mac": mac, "set": fields, "pushed_to": None,
+                                     "error": "offline: its HA entities are unavailable"})
+        if push == []:
+            return self._reply(200, {"mac": mac, "set": fields, "pushed_to": None,
+                                     "deferred_to_interval_report": True})
         peer = push_property_report(mac, push)
         self._reply(200 if peer else 503, {"mac": mac, "set": fields, "pushed_to": peer})
 
@@ -1244,7 +1410,7 @@ def discovery_results():
 
 def _on_ha_change(mac, fields):
     push = apply_sensor_fields(mac, fields)
-    if sensor_adopted(mac):
+    if push and sensor_adopted(mac) and sensor_online(mac):
         push_property_report(mac, push)
 
 
@@ -1260,24 +1426,6 @@ def _resync_changed_profiles():
         if entry.get("adopted") and entry.get("profile_sig") != sig:
             log(f"  {dev['mac']}: advertised properties changed, rebooting it so Protect re-reads them")
             set_sensor_state(dev["mac"], booted_at=time.time(), button_at=0, profile_sig=sig)
-
-
-def _on_ha_heartbeat(mac):
-    if sensor_adopted(mac):
-        push_property_report(mac)
-
-
-def _test_sensor_heartbeat_loop():
-    """HALink heartbeats only HA-linked devices. Test sensors need their own
-    periodic report or Protect marks them offline once they go quiet."""
-    while True:
-        time.sleep(ha_link.HEARTBEAT_SECONDS)
-        try:
-            for dev in ha_link.test_sensors():
-                if sensor_adopted(dev["mac"]):
-                    push_property_report(dev["mac"])
-        except Exception as e:
-            log(f"  test sensor heartbeat error: {e!r}")
 
 
 def _retry_ssl_io(fn):
@@ -1419,9 +1567,10 @@ def main():
     _resync_changed_profiles()
     start_control_server()
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
-                   on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
+                   on_change=_on_ha_change, on_availability=_on_ha_availability,
+                   log=log).start()
     threading.Thread(target=_announce_new_devices_loop, daemon=True).start()
-    threading.Thread(target=_test_sensor_heartbeat_loop, daemon=True).start()
+    threading.Thread(target=_heartbeat_loop, daemon=True).start()
     # Protect's HA integration re-imports adopted sensors; disable those copies.
     ha_registry.start(log)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
