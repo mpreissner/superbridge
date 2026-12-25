@@ -97,6 +97,7 @@ from OpenSSL import SSL, crypto
 from nacl.public import PrivateKey
 
 import bridge_handshake
+import ha_link
 
 # === LoRa application-layer message codec, ground-truthed from service.js
 # module 70666 (encodeMessage/decodeMessage). Header is always
@@ -351,7 +352,7 @@ def _apply_installed_version(key, image):
         return
     set_sensor_state(key, fw_version=[*ver, 0])
     log(f"  LORA FW: {key} installed firmware is {'.'.join(map(str, ver))}")
-_PROBE_START = None  # set in main(); UPTIME counts from probe start
+_PROBE_START = None  # set in main() (wall clock); UPTIME fallback when a sensor has no booted_at
 
 
 def _default_property_value(mac, prop_id):
@@ -363,7 +364,9 @@ def _default_property_value(mac, prop_id):
     if stored is not None:
         return bytes.fromhex(stored)
     if prop_id == PROP_UPTIME:
-        up = int(time.monotonic() - (_PROBE_START or time.monotonic()))
+        # Counts from the sensor's adoption (booted_at, wall clock) so a probe
+        # restart doesn't look like a sensor reboot to Protect.
+        up = int(time.time() - entry.get("booted_at", _PROBE_START or time.time()))
         return struct.pack(">I", up)
     if prop_id == PROP_BATTERY:
         # charge %, voltage mV u16BE, flags (bit0 low, bit1 plugged, bit2 charging)
@@ -653,6 +656,9 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
             if params.get("fallbackKey") and _load_sensors().get(
                     _norm_mac(params.get("mac")), {}).get("pending"):
                 set_sensor_state(params.get("mac"), adopted=True, pending=False)
+                # Protect's post-adoption sync never asks for battery or
+                # entry state, so send the current values once it settles.
+                threading.Timer(5, push_property_report, args=(params.get("mac"),)).start()
             result = {}
         elif method == "removeDevice":
             # Ground-truthed from service.js module 742072's connectDevice():
@@ -706,9 +712,10 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     device_pub = bytes(device_priv.public_key)
                     device_fallback_pub = bytes(device_fallback_priv.public_key)
                     resp = encode_adopt_response(msg_tag, device_pub, device_fallback_pub)
-                    set_sensor_state(params.get("mac"), pending=True)
+                    # A fresh adoption is a fresh boot: UPTIME counts from here.
+                    set_sensor_state(params.get("mac"), pending=True, booted_at=time.time())
                     sendmessage_reply_event = {
-                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "mac": _colon_mac(params.get("mac")),
                         "data": resp.hex(),
                         "signal": {"rssi": -60, "snr": 10},
                     }
@@ -721,7 +728,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     fw_maj, fw_min, fw_pat, fw_bld = sensor_fw_version(mac_hex)
                     report = encode_device_info_report(
                         msg_tag,
-                        device_type=TEST_DISCOVERY_DEVICE["ssid"],
+                        device_type=_sensor_sysid(mac_hex),
                         fw_major=fw_maj, fw_minor=fw_min, fw_patch=fw_pat,
                         fw_build_id=fw_bld,
                         hw_revision=1,
@@ -730,7 +737,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                         supported_properties=USL_ENTRY_SUPPORTED_PROPERTIES,
                     )
                     sendmessage_reply_event = {
-                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "mac": _colon_mac(params.get("mac")),
                         "data": report.hex(),
                         "signal": {"rssi": -60, "snr": 10},
                     }
@@ -744,7 +751,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                 elif msg_id in (MSG_FIRMWARE_UPDATE_START, MSG_FIRMWARE_CHUNK_RESPONSE):
                     resp = handle_firmware_message(params.get("mac"), msg_id, msg_tag, raw[2:])
                     sendmessage_reply_event = {
-                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "mac": _colon_mac(params.get("mac")),
                         "data": resp.hex(),
                         "signal": {"rssi": -60, "snr": 10},
                     }
@@ -781,7 +788,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                         log(f"  [{peer}] LORA: PROPERTY_SET tag={msg_tag} "
                             f"{[(p, c, v.hex()) for p, c, v in props]} -> echo PROPERTY_REPORT")
                     sendmessage_reply_event = {
-                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "mac": _colon_mac(params.get("mac")),
                         "data": resp.hex(),
                         "signal": {"rssi": -60, "snr": 10},
                     }
@@ -826,14 +833,13 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
         return
 
     if method == "discoveryStart":
-        try:
-            body = dict(TEST_DISCOVERY_DEVICE,
-                        adopted=sensor_adopted(TEST_DISCOVERY_DEVICE["mac"]))
-            event_frame = build_event_frame("discoveryResult", body)
-            _retry_ssl_io(lambda: tls.sendall(event_frame))
-            log(f"  [{peer}] EVENT: sent discoveryResult body={body}")
-        except Exception as e:
-            log(f"  [{peer}] EVENT: failed to send discoveryResult: {e!r}")
+        for body in discovery_results():
+            try:
+                event_frame = build_event_frame("discoveryResult", body)
+                _retry_ssl_io(lambda: tls.sendall(event_frame))
+                log(f"  [{peer}] EVENT: sent discoveryResult body={body}")
+            except Exception as e:
+                log(f"  [{peer}] EVENT: failed to send discoveryResult: {e!r}")
 
     if method == "sendMessage" and sendmessage_reply_event is not None:
         # The application-layer reply to whatever LoRa message was decoded
@@ -980,6 +986,32 @@ def start_control_server():
     log(f"control endpoint on http://{CONTROL_HOST}:{CONTROL_PORT}/sensors/<MAC>")
 
 
+def _sensor_sysid(mac):
+    dev = ha_link.linked_device(mac or "")
+    return dev["sysid"] if dev else TEST_DISCOVERY_DEVICE["ssid"]
+
+
+def discovery_results():
+    """The synthetic test sensor plus every published, linkable SuperBridge
+    device (entity_map.json), each with its adoption state."""
+    bodies = [dict(TEST_DISCOVERY_DEVICE, adopted=sensor_adopted(TEST_DISCOVERY_DEVICE["mac"]))]
+    for dev in ha_link.linked_devices():
+        bodies.append({"adopted": sensor_adopted(dev["mac"]), "mac": _colon_mac(dev["mac"]),
+                       "signal": {"rssi": -60, "snr": 10}, "ssid": dev["sysid"]})
+    return bodies
+
+
+def _on_ha_change(mac, fields):
+    set_sensor_state(mac, **fields)
+    if sensor_adopted(mac):
+        push_property_report(mac)
+
+
+def _on_ha_heartbeat(mac):
+    if sensor_adopted(mac):
+        push_property_report(mac)
+
+
 def _retry_ssl_io(fn):
     """pyOpenSSL raises SSL.WantReadError/WantWriteError when the
     underlying blocking socket's single read/write didn't fully satisfy
@@ -1114,8 +1146,10 @@ def handle(conn, addr):
 def main():
     global _PROBE_START
     import time
-    _PROBE_START = time.monotonic()
+    _PROBE_START = time.time()
     start_control_server()
+    ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
+                   on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
