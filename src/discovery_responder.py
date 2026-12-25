@@ -12,6 +12,7 @@ import struct
 import sys
 import time
 import ipaddress
+import json
 
 PORT = 10001
 MAC = "02:00:00:53:42:f5"
@@ -19,9 +20,19 @@ ADVERTISE_IP = "192.168.1.20"
 HOSTNAME = "USL Gateway"
 FWVERSION = "LS.sav530q.v1.10.0.0.161ecd7.260305.0704"
 SYSID = 0xae90
-ADOPTED = False  # Bridge was removed from Protect's DB; advertise as adoptable
-# so discovery scans surface it again instead of "is still adopted ...
-# skipping auto-readopt".
+STATE_FILE = "/opt/superbridge/state.json"  # owned by ws_client.py
+
+
+def is_adopted():
+    # Read on every reply so the advertised flag always tracks the real
+    # adoption state: Protect skips auto-readopt when an adopted device
+    # advertises itself as adoptable, and won't offer adoption for one that
+    # advertises adopted.
+    try:
+        with open(STATE_FILE) as f:
+            return bool(json.load(f).get("adopted"))
+    except (OSError, ValueError):
+        return False
 DEVICE_ID = "22222222-3333-4444-5555-666666666666"
 GUID = bytes.fromhex("11111111222233334444555555555555"[:32])
 # This NVR's own stable controller id - observed both in the real adopted
@@ -52,6 +63,7 @@ def parse_query(wire, mac):
 
 
 def build_response(command):
+    adopted = is_adopted()
     macb = mac_bytes(MAC)
     addr = ipaddress.IPv4Address(ADVERTISE_IP).packed
     uptime = int(time.time() - _START)
@@ -62,12 +74,12 @@ def build_response(command):
         (0x0A, struct.pack(">I", uptime)),
         (0x0B, HOSTNAME.encode()[:63]),
         (0x0C, HOSTNAME.encode()[:63]),
-        (0x17, struct.pack(">I", int(not ADOPTED))),
+        (0x17, struct.pack(">I", int(not adopted))),
         (0x03, FWVERSION.encode()[:127]),
         (0x10, struct.pack("<H", SYSID)),
         (0x20, DEVICE_ID.encode()),
     ]
-    if ADOPTED:
+    if adopted:
         fields.append((0x26, CONTROLLER_ID))
     fields.append((0x2B, GUID))
     fields.append((0x2C, b"\x03"))
