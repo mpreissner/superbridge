@@ -102,6 +102,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 | **VLAN tag** | none | blank or 1–4094. Not offered for SDN vnets (they carry their own tag) |
 | **IP** | static recommended | `CIDR` + gateway, or `dhcp`. With DHCP, warn that Protect is told this IP and a lease change breaks the link, so a reservation is needed |
 | DNS server | the PVE host's | optional |
+| **Internet during install** | "the Protect network has internet, or not sure" | or "use a temporary install network", which asks for its bridge, VLAN and IP (`dhcp` default) ([below](#install-network)) |
 | **NVR IP** | — | ping, then TCP 22 and 7442 reachable *from the CT* (checked after creation; on failure, offer to re-enter) |
 | **NVR SSH user** | `root` | |
 | **NVR SSH password** | — (hidden) | verified by a test login from the CT |
@@ -117,9 +118,11 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 
 1. `pct create` with the answers, `--tags superbridge`, and a description of `SuperBridge <version>, deployed <date> by superbridge-deploy.sh`. Then `pct start` and wait for network: poll `pct exec … ip -4 addr` and a ping to the gateway, with a 60 s timeout.
 2. If DHCP, read the leased IP. It becomes `GATEWAY_IP`.
-3. Push the bundle and run `install.sh --new` inside the CT.
+3. Push the bundle (kept in the CT until the install ends). Check the mirror from the CT (`getent hosts deb.debian.org`, then TCP 80); if it fails, offer retry / temporary install network / abort. Run `install.sh --packages`.
+4. If the CT is on the install network, move it to the Protect network (`pct stop`, `pct set --net0 <final>`, `pct start`) and wait for its IP. A static IP must come up as entered.
+5. Check the NVR from the CT, then run `install.sh --new` inside the CT.
    - Pass the answers through an env file that is pushed to `/root/.superbridge-install.env` (mode 600) and deleted on exit, **not** on the command line, so secrets never appear in `ps`, the shell trace or the log.
-4. `install.sh --new`:
+6. `install.sh --new`:
    1. `apt-get install -y python3 nodejs openssl python3-cryptography python3-openssl python3-nacl python3-requests sshpass openssh-client iproute2 ca-certificates`.
    2. Copy the code to `/opt/superbridge/`, the units to `/etc/systemd/system/`, and write `VERSION`.
    3. Generate the identity: `GATEWAY_MAC` (02:xx random), `GATEWAY_GUID` (uuid4) and `DEVICE_ID`. Write `/etc/superbridge/superbridge.env` (mode 644, no secrets).
@@ -128,18 +131,19 @@ Every prompt shows a default in brackets, and the answer is validated before mov
    6. If HA answers were given, write `ha_config.json` (mode 600).
    7. `systemctl daemon-reload && systemctl enable --now superbridge-*`.
    8. Run the health check ([below](#health-check)).
-5. Print the result:
+7. Print the result:
    - CT ID and IP;
    - the admin UI URL `http://<ip>:8099`;
    - "In Protect → Devices, adopt **USL Gateway**";
    - the CT root password if it was generated;
-   - the log path.
+   - the log path;
+   - the network paths SuperBridge needs ([below](#network-requirements)).
 
 ### 3. Upgrade
 
 1. Read the installed version. Show `installed → new`, and warn on a downgrade.
 2. **Snapshot** with `pct snapshot <id> pre-superbridge-<version, dots as _>-<YYYYmmddHHMM>` when the storage supports it. Otherwise, after warning, back up to `/opt/superbridge/backups/<ts>.tar.gz` (everything except `captures/` and `backups/`).
-3. Push the bundle, then run `install.sh --upgrade`:
+3. Push the bundle. If `install.sh --missing-packages` lists anything, install it first (`--packages`), using the mirror check and, if chosen, the install network ([below](#install-network)); the CT is moved back before `--upgrade`. Then run `install.sh --upgrade`:
    - replaces `*.py`, the units and `VERSION`;
    - **never touches** the identity, cert/key, `ha_config.json`, `state.json`, `entity_map.json`, `lora_sensors.json`, `test_sensors.json`, `ha_disabled_devices.json`, `captures/`, `kdf/` or `crypto_helper/`.
 4. **Legacy migration**: when there is no `/etc/superbridge/superbridge.env`, build it from:
@@ -154,6 +158,28 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 7. If the health check fails, offer a **rollback** (`pct rollback` to the snapshot, or restore the tarball). Show the failing check either way.
 8. After a successful upgrade, keep the snapshot and tell the user how to delete it.
 9. Remove the hand-deploy leftovers (`*.bak-*`, `bak/`) only after confirmation.
+
+## Install network
+
+Many sites block the internet from the Protect VLAN. SuperBridge needs none at runtime: only `apt` needs the Debian mirrors, once, during install.
+
+- The CT is created with its final MAC on the install network (bridge/VLAN/IP of the user's choice), packages are installed, then `net0` is replaced with the Protect network's and the CT restarted. Nothing but `net0` changes.
+- With the direct path ("has internet, or not sure"), a failed mirror check offers retry (after fixing firewall/DNS), a temporary install network, or abort. Choosing the install network there needs no restart of the prompts.
+- Upgrades use the same hop only when new packages are needed, and warn that the gateway drops off Protect for a minute or two.
+- On failure while on the install network: a new deploy that keeps the CT prints the `pct set --net0` command that restores it; an upgrade moves it back automatically before offering the rollback.
+
+## Network requirements
+
+Printed at the end of every deploy and upgrade:
+
+| From → to | Ports | When |
+|---|---|---|
+| CT → NVR | TCP 7442, UDP 10001 | always |
+| CT → NVR | TCP 22 | when the Protect JS is (re-)extracted |
+| NVR → CT | TCP 443, 8381, 8571, UDP 10001 | always (same VLAN: nothing to do) |
+| CT → Home Assistant | the HA URL's port | if HA is configured |
+| admin → CT | TCP 8099 | admin UI |
+| CT → internet | HTTP to Debian mirrors | install, and upgrades that add packages |
 
 ## Protect JavaScript extraction
 
@@ -235,7 +261,7 @@ Where the build differs from the plan above, the build wins:
 - **Legacy upgrade needs the NVR password.** The live host has no `protect_js.json`, so its first upgrade must extract. The deploy script forces re-extraction whenever `protect_js.json` is missing.
 - **Root password** goes in through `chpasswd` on stdin after the CT starts, never `pct create --password`. A generated password is printed to the terminal only, never to the log.
 - **install.sh exit codes:** 0 ok, 1 error, 10 health failed, 11 only the console link is missing (a warning on new deploys). Health is reported through a `HEALTH_RC` variable so `set -e` and the ERR trap don't treat a failed check as a crash.
-- **install.sh modes:** `--new`, `--upgrade`, `--migrate-preview` (prints the env it would write, changes nothing), `--health`.
+- **install.sh modes:** `--new`, `--upgrade`, `--migrate-preview` (prints the env it would write, changes nothing), `--health`, `--packages` (apt only; `apt-get update` fails on any unreachable source, with an error naming the internet requirement), `--missing-packages` (lists what `--packages` would install).
 - **Log sanitizer** is a perl filter on a dedicated fd that re-reads the secrets file whenever it changes (`name<TAB>value` lines, written the moment each secret is read), and keeps its last list if the file disappears during cleanup.
 - **Scan** reads its CT list on fd 6 and runs `pct exec` with `</dev/null`, so probes can't swallow the menu's input.
 
@@ -247,8 +273,12 @@ Where the build differs from the plan above, the build wins:
 - `install.sh --new` then `--upgrade` in a Debian 13 container with systemd and the NVR stubbed: packages, code, extraction, self-test, env, cert, `ha_config.json` (600), refusal of a second `--new`, and no secret in the output.
 - Sanitizer redacts listed secrets, Bearer headers, JWTs and PEM keys, and keeps IPs and MACs.
 
+- `install.sh --packages` in Debian 13 with `--network none` (clean failure naming the cause) and with network (installs, then "already installed").
+- Network hop with a stubbed `pct`: mirror check fails on the Protect net, `stop → set → start` onto the install net with the same hwaddr, check passes, and the final `net0` is restored byte-for-byte.
+
 ### Not yet verified
 
-- `superbridge-deploy.sh` on a real PVE node (new deploy, remote-node upgrade, rollback).
+- `superbridge-deploy.sh` on a real PVE node (new deploy, remote-node upgrade, rollback). Run 3 failed at `apt-get` on a Protect VLAN without internet, which led to the install network.
+- The install-network hop on a real node.
 - The legacy upgrade of CT 192.168.1.20.
 - Adoption of a fresh deploy with a single `DEVICE_ID`/`GUID` for every service.

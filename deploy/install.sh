@@ -5,6 +5,8 @@
 #   install.sh --upgrade          replace code + units, keep identity and state
 #   install.sh --migrate-preview  print the env file a legacy upgrade would write
 #   install.sh --health           run the health check only
+#   install.sh --packages         install missing packages only (the one step needing internet)
+#   install.sh --missing-packages print the packages not yet installed
 #
 # Run from an unpacked bundle (src/, deploy/, VERSION side by side).
 #
@@ -64,18 +66,26 @@ valid_mac() { [[ ${1,,} =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]]; }
 
 # ---------------------------------------------------------------- packages
 
-install_packages() {
-    local pkgs=(python3 nodejs openssl python3-cryptography python3-openssl python3-nacl
-                python3-requests sshpass openssh-client iproute2 ca-certificates)
-    local missing=()
-    for p in "${pkgs[@]}"; do
-        [[ $(dpkg-query -W -f='${Status}' "$p" 2>/dev/null) == "install ok installed" ]] || missing+=("$p")
+PKGS=(python3 nodejs openssl python3-cryptography python3-openssl python3-nacl
+      python3-requests sshpass openssh-client iproute2 ca-certificates)
+
+missing_packages() {  # prints the packages that are not installed, one per line
+    local p
+    for p in "${PKGS[@]}"; do
+        [[ $(dpkg-query -W -f='${Status}' "$p" 2>/dev/null) == "install ok installed" ]] || echo "$p"
     done
+}
+
+# The only step that needs the internet. Runtime needs none.
+install_packages() {
+    local missing=()
+    mapfile -t missing < <(missing_packages)
     if ((${#missing[@]})); then
         log "installing packages: ${missing[*]}"
         export DEBIAN_FRONTEND=noninteractive
-        apt-get update -q
-        apt-get install -y -q --no-install-recommends "${missing[@]}"
+        local why="the container needs outbound internet (Debian mirrors) while packages install"
+        apt-get update -q -o APT::Update::Error-Mode=any || die "apt-get update failed: $why"
+        apt-get install -y -q --no-install-recommends "${missing[@]}" || die "package install failed: $why"
     else
         log "packages already installed"
     fi
@@ -433,10 +443,12 @@ main() {
     case "${1:-}" in
         --new) do_new ;;
         --upgrade) do_upgrade ;;
+        --packages) install_packages ;;
+        --missing-packages) missing_packages ;;
         --migrate-preview)
             if [[ -f "$ENV_FILE" ]]; then cat "$ENV_FILE"; else legacy_env; fi ;;
         --health) health upgrade ;;
-        *) sed -n '2,24p' "${BASH_SOURCE[0]}"; exit 1 ;;
+        *) sed -n '2,25p' "${BASH_SOURCE[0]}"; exit 1 ;;
     esac
     exit "$HEALTH_RC"
 }

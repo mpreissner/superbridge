@@ -220,9 +220,18 @@ fail() {  # message
             say "Container $CTID destroyed."
         else
             say "Container $CTID kept. Re-run this script and choose Upgrade to finish the install."
+            if ((ON_INSTALL_NET)); then
+                say "It is still on the install network; it is moved back to the Protect network by:"
+                say "  pct stop $CTID && pct set $CTID --net0 '$FINAL_NET0' && pct start $CTID"
+            fi
         fi
-    elif [[ $MODE == upgrade && ( -n $SNAPSHOT || -n $BACKUP_TGZ ) ]]; then
-        if confirm "Roll container $CTID back to its pre-upgrade state?" y; then
+    elif [[ $MODE == upgrade ]]; then
+        # Back on its real network first: Protect must find it there whatever else happens.
+        if ((ON_INSTALL_NET)); then
+            set_net0 "$FINAL_NET0" && ON_INSTALL_NET=0
+            ((ON_INSTALL_NET)) && say "Could not restore net0; run: pct stop $CTID && pct set $CTID --net0 '$FINAL_NET0' && pct start $CTID"
+        fi
+        if [[ -n $SNAPSHOT || -n $BACKUP_TGZ ]] && confirm "Roll container $CTID back to its pre-upgrade state?" y; then
             rollback
         fi
     fi
@@ -376,14 +385,126 @@ write_answers() {  # KEY=VALUE ... ; pushed mode 600, deleted by install.sh on e
     logonly "answers pushed: $(printf '%s ' "${@%%=*}")"
 }
 
-run_install() {  # mode ; returns install.sh's exit code
+run_install() {  # mode [keep] ; returns install.sh's exit code. keep: leave the bundle for a later step
     local rc=0
     say "Running install.sh $1 inside CT $CTID (output follows)"
     logonly "+ pct exec $CTID -- bash /root/superbridge-bundle/deploy/install.sh $1"
     ct_exec bash /root/superbridge-bundle/deploy/install.sh "$1" || rc=$?
     logonly "  exit $rc"
-    ct_exec rm -rf /root/superbridge-bundle /root/.superbridge-install.env || true
+    [[ ${2:-} == keep ]] || ct_exec rm -rf /root/superbridge-bundle /root/.superbridge-install.env || true
     return "$rc"
+}
+
+# ------------------------------------------------------------------ networks
+
+NET_BRIDGE="" NET_VLAN=""
+# Asks for a bridge (SDN vnets included) and VLAN tag; sets NET_BRIDGE, NET_VLAN.
+ask_net() {
+    local bridges vnets
+    mapfile -t bridges < <(on_node ip -br link show type bridge | awk '$1 !~ /^(fwbr|fwln|fwpr|veth|tap)/ {print $1}')
+    mapfile -t vnets < <(pvesh get /cluster/sdn/vnets --output-format json 2>/dev/null |
+        perl -MJSON::PP -0777 -ne 'print "$_->{vnet}\n" for @{decode_json($_)}' 2>/dev/null || true)
+    local all=("${bridges[@]}") v is_vnet=0
+    for v in "${vnets[@]}"; do [[ " ${bridges[*]} " == *" $v "* ]] || all+=("$v"); done
+    ((${#all[@]})) || fail "no Linux bridges found"
+    say "Network bridge (SDN vnets included):"; choose NET_BRIDGE "Bridge" "${all[@]}"
+    for v in "${vnets[@]}"; do [[ $v == "$NET_BRIDGE" ]] && is_vnet=1; done
+    NET_VLAN=""
+    if ((is_vnet)); then
+        say "  $NET_BRIDGE is an SDN vnet; it carries its own VLAN tag."
+    else
+        ask NET_VLAN "VLAN tag (blank for none)" "" valid_vlan
+    fi
+}
+
+# The temporary network used only while packages install.
+USE_INSTALL_NET=0 INST_BRIDGE="" INST_VLAN="" INST_IP="" INST_GW=""
+ON_INSTALL_NET=0   # the CT is on the install network right now
+FINAL_NET0=""      # the CT's real net0, restored after the install network
+
+ask_install_net() {
+    say ""
+    say "Install network: any bridge/VLAN with outbound internet. The container sits"
+    say "there only while packages install, keeps the same MAC, then moves back."
+    ask_net
+    INST_BRIDGE=$NET_BRIDGE INST_VLAN=$NET_VLAN
+    ask INST_IP "Install network IPv4 address in CIDR form, or 'dhcp'" dhcp valid_cidr
+    INST_GW=""
+    [[ $INST_IP == dhcp ]] || ask INST_GW "Install network gateway" "" valid_ip
+    USE_INSTALL_NET=1
+}
+
+net0_for() {  # bridge vlan ip gw mac
+    local n="name=eth0,bridge=$1,hwaddr=$5,firewall=0"
+    if [[ $3 == dhcp ]]; then n+=",ip=dhcp"; else n+=",ip=$3,gw=$4"; fi
+    [[ -n $2 ]] && n+=",tag=$2"
+    printf '%s\n' "$n"
+}
+
+wait_ip() {  # prints the CT's IPv4 once it has one; returns 1 after 60 s
+    local deadline=$((SECONDS + 60)) ip=""
+    while ((SECONDS < deadline)); do
+        ip=$(ct_ipv4 || true)
+        [[ -n $ip ]] && { printf '%s\n' "$ip"; return 0; }
+        sleep 2
+    done
+    return 1
+}
+
+set_net0() {  # net0 ; restarts the CT on it. stop/set/start: the CT's ifupdown only reads it at boot
+    say "Moving CT $CTID: net0 $1"
+    [[ $(ct_status) == running ]] && run on_node pct stop "$CTID"
+    run on_node pct set "$CTID" --net0 "$1"
+    run on_node pct start "$CTID"
+    local ip
+    ip=$(wait_ip) || { say "  no IPv4 address within 60 s"; return 1; }
+    say "  container IP $ip"
+}
+
+to_install_net() {
+    local mac
+    mac=$(sed -n 's/.*hwaddr=\([^,]*\).*/\1/p' <<<"$FINAL_NET0")
+    set_net0 "$(net0_for "$INST_BRIDGE" "$INST_VLAN" "$INST_IP" "$INST_GW" "$mac")" \
+        || fail "container got no address on the install network"
+    ON_INSTALL_NET=1
+}
+
+to_final_net() {
+    set_net0 "$FINAL_NET0" || fail "container got no address back on the Protect network"
+    ON_INSTALL_NET=0
+}
+
+# Checks that the CT reaches the Debian mirror (DNS, then TCP 80).
+internet_ok() {
+    if ! ct_exec getent hosts deb.debian.org >/dev/null 2>&1; then
+        say "  ✗ deb.debian.org does not resolve from the container (DNS)"; return 1
+    fi
+    if ct_exec timeout 6 bash -c '</dev/tcp/deb.debian.org/80' 2>/dev/null; then
+        say "  ✓ Debian mirror reachable from the container"; return 0
+    fi
+    say "  ✗ deb.debian.org:80 not reachable from the container (outbound internet blocked?)"; return 1
+}
+
+# Loops until the CT can install packages: retry, switch to a temporary install
+# network, or give up. $1 = now: move at once | plan: only decide (upgrade
+# decides before its snapshot and moves after it).
+need_internet() {
+    local pick other
+    while ! internet_ok; do
+        other=""; ((ON_INSTALL_NET)) && other=" (a different one)"
+        choose pick "Package mirror unreachable" \
+            "retry (after fixing the firewall or DNS)" \
+            "use a temporary install network$other" \
+            "abort"
+        case $pick in
+            retry*) ;;
+            use*)   ask_install_net
+                    [[ $1 == plan ]] && return 0
+                    to_install_net ;;
+            *)      [[ $1 == plan ]] && { say "Nothing changed."; exit 0; }
+                    fail "the container cannot reach the Debian mirror to install packages" ;;
+        esac
+    done
 }
 
 nvr_reachable() {  # ip -> checks TCP 22 and 7442 from inside the CT
@@ -419,28 +540,27 @@ new_prompts() {
     ((${#storages[@]})) || fail "no active storage with 'vztmpl' content for the template"
     say "Template storage:"; choose TEMPLATE_STORAGE "Storage" "${storages[@]}"
 
-    local bridges vnets
-    mapfile -t bridges < <(ip -br link show type bridge | awk '$1 !~ /^(fwbr|fwln|fwpr|veth|tap)/ {print $1}')
-    mapfile -t vnets < <(pvesh get /cluster/sdn/vnets --output-format json 2>/dev/null |
-        perl -MJSON::PP -0777 -ne 'print "$_->{vnet}\n" for @{decode_json($_)}' 2>/dev/null || true)
-    local all=("${bridges[@]}") v
-    for v in "${vnets[@]}"; do [[ " ${bridges[*]} " == *" $v "* ]] || all+=("$v"); done
-    ((${#all[@]})) || fail "no Linux bridges found"
-    say "Network bridge (SDN vnets included):"; choose BRIDGE "Bridge" "${all[@]}"
-    IS_VNET=0; for v in "${vnets[@]}"; do [[ $v == "$BRIDGE" ]] && IS_VNET=1; done
-    VLAN=""
-    if ((IS_VNET)); then
-        say "  $BRIDGE is an SDN vnet; it carries its own VLAN tag."
-    else
-        ask VLAN "VLAN tag (blank for none)" "" valid_vlan
-    fi
-
+    say ""
+    say "Protect network: where SuperBridge lives, normally the NVR's VLAN."
+    ask_net
+    BRIDGE=$NET_BRIDGE VLAN=$NET_VLAN
     say "Protect is told this container's IP, so a static address (or a DHCP reservation) is needed."
     ask CT_IP "IPv4 address in CIDR form, or 'dhcp'" "" valid_cidr
     CT_GW=""
     [[ $CT_IP == dhcp ]] || ask CT_GW "Gateway" "" valid_ip
     [[ $CT_IP == dhcp ]] && warn "with DHCP, make a reservation for this container's MAC or the Protect link breaks when the lease changes"
     ask DNS "DNS server (blank = same as this host)" "" valid_ip_opt
+
+    say ""
+    say "Installing needs outbound internet (Debian package mirrors) once; SuperBridge"
+    say "itself never does. If the Protect network blocks the internet, the container can"
+    say "be built on another network and moved to the Protect network afterwards."
+    local inet
+    choose inet "Internet during install" \
+        "the Protect network has internet, or not sure (it is checked first)" \
+        "use a temporary install network, then move to the Protect network"
+    USE_INSTALL_NET=0
+    [[ $inet == use* ]] && ask_install_net
 
     say ""
     say "The installer logs in to the NVR over SSH once, to copy the Protect JavaScript"
@@ -474,6 +594,8 @@ new_summary() {
     say "  Container     $CTID ($CT_HOSTNAME) on $LOCAL_NODE"
     say "  Resources     ${DISK_GB} GB on $ROOT_STORAGE, $CORES core(s), $MEMORY_MB MB"
     say "  Network       $BRIDGE${VLAN:+ vlan $VLAN}, $CT_IP${CT_GW:+ gw $CT_GW}${DNS:+ dns $DNS}"
+    ((USE_INSTALL_NET)) &&
+    say "  Install net   $INST_BRIDGE${INST_VLAN:+ vlan $INST_VLAN}, $INST_IP${INST_GW:+ gw $INST_GW} (packages only, then moved)"
     say "  MAC           $GATEWAY_MAC (also the gateway MAC Protect sees)"
     say "  NVR           $NVR_USER@$NVR_IP, password ••••"
     say "  Home Asst.    ${HA_URL:-(set later)}${HA_TOKEN:+, token ••••}"
@@ -506,9 +628,12 @@ do_new() {
 
     phase "Creating container $CTID"
     ensure_template
-    local net="name=eth0,bridge=$BRIDGE,hwaddr=$GATEWAY_MAC,firewall=0"
-    if [[ $CT_IP == dhcp ]]; then net+=",ip=dhcp"; else net+=",ip=$CT_IP,gw=$CT_GW"; fi
-    [[ -n $VLAN ]] && net+=",tag=$VLAN"
+    FINAL_NET0=$(net0_for "$BRIDGE" "$VLAN" "$CT_IP" "$CT_GW" "$GATEWAY_MAC")
+    local net=$FINAL_NET0
+    if ((USE_INSTALL_NET)); then
+        net=$(net0_for "$INST_BRIDGE" "$INST_VLAN" "$INST_IP" "$INST_GW" "$GATEWAY_MAC")
+        say "  built on the install network; moved to the Protect network after packages install"
+    fi
     local args=(create "$CTID" "$TEMPLATE" --hostname "$CT_HOSTNAME" --rootfs "$ROOT_STORAGE:$DISK_GB"
                 --cores "$CORES" --memory "$MEMORY_MB" --swap 512 --unprivileged 1 --features nesting=1
                 --onboot 1 --tags superbridge --net0 "$net"
@@ -517,24 +642,34 @@ do_new() {
     [[ -n $SSH_KEY_FILE ]] && args+=(--ssh-public-keys "$SSH_KEY_FILE")
     run pct "${args[@]}"
     CT_CREATED=1
+    ON_INSTALL_NET=$USE_INSTALL_NET
     run pct start "$CTID"
 
     say "Waiting for the network"
-    local deadline=$((SECONDS + 60)) ip=""
-    while ((SECONDS < deadline)); do
-        ip=$(ct_ipv4 || true)
-        [[ -n $ip ]] && break
-        sleep 2
-    done
-    [[ -n $ip ]] || fail "container got no IPv4 address within 60 s"
+    local ip
+    ip=$(wait_ip) || fail "container got no IPv4 address within 60 s"
     say "  container IP $ip"
-    GATEWAY_IP=$ip
 
     if [[ -n $CT_ROOT_PW ]]; then
         printf 'root:%s\n' "$CT_ROOT_PW" | pct exec "$CTID" -- chpasswd || fail "could not set the root password"
         logonly "root password set"
     fi
 
+    phase "Installing packages"
+    push_bundle
+    need_internet now
+    run_install --packages keep || fail "package install failed (see above)"
+
+    if ((ON_INSTALL_NET)); then
+        phase "Moving to the Protect network"
+        to_final_net
+    fi
+    GATEWAY_IP=$(wait_ip) || fail "container got no IPv4 address on the Protect network"
+    if [[ $CT_IP != dhcp && $GATEWAY_IP != "${CT_IP%/*}" ]]; then
+        fail "container came up as $GATEWAY_IP, expected ${CT_IP%/*}"
+    fi
+
+    phase "Checking the NVR"
     while ! nvr_reachable "$NVR_IP"; do
         if confirm "Re-enter the NVR IP?" y; then
             ask NVR_IP "NVR / Protect console IP" "$NVR_IP" valid_ip
@@ -547,7 +682,6 @@ do_new() {
 
     phase "Installing SuperBridge"
     logonly "pct config:"; pct config "$CTID" | sed 's/^/    /' >&5
-    push_bundle
     write_answers "CONSOLE_IP=$NVR_IP" "NVR_SSH_USER=$NVR_USER" "NVR_SSH_PASSWORD=$NVR_PASS" \
                   "GATEWAY_IP=$GATEWAY_IP" "GATEWAY_MAC=$GATEWAY_MAC" "HA_URL=$HA_URL" "HA_TOKEN=$HA_TOKEN"
     local rc=0
@@ -570,6 +704,19 @@ do_new() {
         logonly "root password shown on the terminal only"
     fi
     say "  Log           $LOG"
+    network_notes
+}
+
+network_notes() {
+    say ""
+    say "Network: SuperBridge needs no internet access to run. If your firewall sits"
+    say "between these, allow (from this container unless noted):"
+    say "  - to the NVR $NVR_IP: TCP 7442 and UDP 10001 always, TCP 22 when the Protect JS is (re-)read"
+    say "  - from the NVR to this container: TCP 443, 8381, 8571 and UDP 10001 (same VLAN: nothing to do)"
+    [[ -n ${HA_URL:-} ]] && say "  - to Home Assistant: $HA_URL"
+    say "  - from your admin machine to this container: TCP 8099 (admin UI)"
+    say "Outbound internet is needed again only for apt updates; upgrades with new"
+    say "packages offer the temporary install network again."
 }
 
 # ------------------------------------------------------------------ upgrade
@@ -635,6 +782,20 @@ do_upgrade() {
         [[ -n $HA_URL ]] && ask_secret HA_TOKEN ha_token "Home Assistant long-lived access token"
     fi
 
+    # New dependencies need the internet; decide how before anything changes.
+    local missing
+    missing=$(ct_exec bash /root/superbridge-bundle/deploy/install.sh --missing-packages | tr '\n' ' ')
+    FINAL_NET0=$(on_node pct config "$CTID" | sed -n 's/^net0: //p')
+    if [[ -n ${missing// } ]]; then
+        say ""
+        say "This version needs packages not yet installed: $missing"
+        need_internet plan
+        if ((USE_INSTALL_NET)); then
+            [[ $FINAL_NET0 == *hwaddr=* ]] || fail "cannot read net0 of CT $CTID to restore it afterwards"
+            warn "the gateway drops off Protect while the container is on the install network (a minute or two)"
+        fi
+    fi
+
     phase "Backup"
     local snap
     snap="pre-superbridge-${SB_VERSION//[^a-zA-Z0-9]/_}-$(date +%Y%m%d%H%M)"
@@ -649,6 +810,13 @@ do_upgrade() {
             --exclude=opt/superbridge/captures --exclude=opt/superbridge/backups \
             opt/superbridge \$(cd / && ls -d etc/superbridge etc/default/superbridge-announce etc/systemd/system/superbridge-*.service 2>/dev/null)"
         say "  backup $BACKUP_TGZ"
+    fi
+
+    if [[ -n ${missing// } ]]; then
+        phase "Installing packages"
+        if ((USE_INSTALL_NET)); then to_install_net; need_internet now; fi
+        run_install --packages keep || fail "package install failed (see above)"
+        if ((ON_INSTALL_NET)); then to_final_net; fi
     fi
 
     phase "Installing SuperBridge $SB_VERSION"
@@ -676,6 +844,7 @@ do_upgrade() {
     [[ -n $SNAPSHOT ]] && say "  Snapshot      $SNAPSHOT (delete when happy: pct delsnapshot $CTID $SNAPSHOT)"
     [[ -n $BACKUP_TGZ ]] && say "  Backup        $BACKUP_TGZ inside the container"
     say "  Log           $LOG"
+    NVR_IP=$console network_notes
 }
 
 # ------------------------------------------------------------------ main

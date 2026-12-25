@@ -51,6 +51,8 @@ The script:
 2. For a new deploy, asks for the CT settings (bridge, VLAN, IP), the NVR IP and
    SSH login, and optionally a Home Assistant URL and token. Nothing changes
    until you confirm the summary.
+   If the Protect VLAN has no internet, choose a temporary install network: the
+   container is built there, then moved to the Protect VLAN.
 3. Creates a Debian 13 container, then runs `deploy/install.sh` inside it. That
    installs packages, pulls the Protect JavaScript from your NVR over SSH,
    generates the gateway identity and TLS cert, starts the services and runs a
@@ -65,6 +67,13 @@ offer a rollback if the health check fails.
 **Logs** go to `/var/log/superbridge-deploy/<timestamp>-<ctid>.log` on the node
 (mode 600). Passwords and tokens are redacted; IPs, MACs and CT IDs are kept.
 Read it, then send it with any bug report.
+
+**Internet** is needed only while packages install (Debian mirrors), never at
+runtime. The script checks it from the container first and, if it is blocked,
+offers to retry, to use a temporary install network, or to abort. At the end it
+lists the firewall paths SuperBridge does need: container → NVR TCP 7442 and
+UDP 10001 (TCP 22 for the Protect JS), NVR → container TCP 443, 8381, 8571 and
+UDP 10001, container → Home Assistant, and you → TCP 8099.
 
 Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
 container, to copy `service.js`), and a static IP or DHCP reservation for the
