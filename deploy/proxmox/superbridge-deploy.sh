@@ -10,7 +10,10 @@
 # Secrets (NVR password, HA token, CT root password) are read hidden, never put
 # on a command line, and redacted from the log.
 set -Eeuo pipefail
-umask 077
+# Not 077: pct create inherits the umask, and an unprivileged CT's rootfs dir
+# must be enterable by the mapped root (uid 100000). Private files (log,
+# secrets, answers) get explicit modes or live in the 700 mktemp dir.
+umask 022
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../.." && pwd)"
@@ -30,7 +33,8 @@ BACKUP_TGZ=""
 WORK="$(mktemp -d /tmp/superbridge-deploy.XXXXXX)"
 SECRETS_FILE="$WORK/secrets"
 LOG_STARTED=0
-: > "$SECRETS_FILE"
+: > "$SECRETS_FILE"; chmod 600 "$SECRETS_FILE"
+RUN_FAILED=""      # last command run() saw fail, for a readable error message
 
 # ------------------------------------------------------------------ logging
 
@@ -95,6 +99,7 @@ run() {
     local rc=0
     "$@" || rc=$?
     logonly "  exit $rc"
+    ((rc == 0)) || RUN_FAILED="$1${2:+ $2}"
     return "$rc"
 }
 
@@ -106,7 +111,7 @@ ask() {  # var prompt default validator
         read -r -p "$prompt${def:+ [$def]}: " ans </dev/tty 2>&4 || exit 1
         ans=${ans:-$def}
         if [[ -z $check ]] || $check "$ans"; then break; fi
-        say "  not valid: '$ans'"
+        say "  not valid"   # the rejected text is not echoed: it may be a misplaced secret
     done
     printf -v "$__v" '%s' "$ans"
     logonly "answer: $prompt = $ans"
@@ -158,7 +163,6 @@ valid_ip_opt()   { [[ -z $1 ]] || valid_ip "$1"; }
 valid_vlan()     { [[ -z $1 ]] || { [[ $1 =~ ^[0-9]+$ ]] && (($1 >= 1 && $1 <= 4094)); }; }
 valid_hostname() { [[ $1 =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]]; }
 valid_ctid()     { [[ $1 =~ ^[0-9]+$ ]] && (($1 >= 100)) && pvesh get /cluster/nextid --vmid "$1" >/dev/null 2>&1; }
-valid_rootmode() { [[ -z $1 || $1 == key || $1 == enter ]]; }
 valid_url_opt()  { [[ -z $1 || $1 =~ ^https?://[^[:space:]]+$ ]]; }
 
 # ------------------------------------------------------------------ node / CT helpers
@@ -229,6 +233,9 @@ fail() {  # message
 
 on_err() {
     local rc=$1 line=$2 cmd=$3
+    # A failure inside run() surfaces as its 'return "$rc"'; name the real command.
+    # shellcheck disable=SC2016  # literal match on the command text
+    if [[ $cmd == 'return "$rc"' && -n $RUN_FAILED ]]; then cmd="$RUN_FAILED"; fi
     logonly "ERR: line $line: $cmd (exit $rc)"
     fail "line $line: $cmd (exit $rc)"
 }
@@ -360,7 +367,7 @@ push_bundle() {
 
 write_answers() {  # KEY=VALUE ... ; pushed mode 600, deleted by install.sh on exit
     local kv
-    : > "$WORK/answers"
+    : > "$WORK/answers"; chmod 600 "$WORK/answers"
     for kv in "$@"; do
         if [[ -n ${kv#*=} ]]; then printf '%s=%q\n' "${kv%%=*}" "${kv#*=}" >> "$WORK/answers"; fi
     done
@@ -413,7 +420,7 @@ new_prompts() {
     say "Template storage:"; choose TEMPLATE_STORAGE "Storage" "${storages[@]}"
 
     local bridges vnets
-    mapfile -t bridges < <(ip -br link show type bridge | awk '{print $1}')
+    mapfile -t bridges < <(ip -br link show type bridge | awk '$1 !~ /^(fwbr|fwln|fwpr|veth|tap)/ {print $1}')
     mapfile -t vnets < <(pvesh get /cluster/sdn/vnets --output-format json 2>/dev/null |
         perl -MJSON::PP -0777 -ne 'print "$_->{vnet}\n" for @{decode_json($_)}' 2>/dev/null || true)
     local all=("${bridges[@]}") v
@@ -449,11 +456,12 @@ new_prompts() {
 
     say ""
     local root
-    ask root "CT root password: blank = generate one, 'key' = use an SSH public key file, 'enter' = type one" "" valid_rootmode
+    say "Container root login:"
+    choose root "Root access" "generate a random password" "type a password" "use an SSH public key file"
     CT_ROOT_PW=""; SSH_KEY_FILE=""; ROOT_PW_GENERATED=0
     case $root in
-        key)   ask SSH_KEY_FILE "Path to the public key file" "/root/.ssh/id_ed25519.pub" 'test -f' ;;
-        enter) ask_secret CT_ROOT_PW ct_root_password "CT root password" ;;
+        use*)  ask SSH_KEY_FILE "Path to the public key file" "/root/.ssh/id_ed25519.pub" 'test -f' ;;
+        type*) ask_secret CT_ROOT_PW ct_root_password "CT root password" ;;
         *)     CT_ROOT_PW=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-20); add_secret ct_root_password "$CT_ROOT_PW"; ROOT_PW_GENERATED=1 ;;
     esac
 
