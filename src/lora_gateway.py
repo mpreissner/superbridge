@@ -905,7 +905,7 @@ TEST_DISCOVERY_DEVICE = {
 # pyOpenSSL Connections are not safe for concurrent send/recv from different
 # threads, so other threads never write to a link: they queue frames, and the
 # link's own handler thread sends them between reads.
-_links = []  # [{"peer", "queue", "handshake", "held"}], most recent last
+_links = []  # [{"peer", "queue", "handshake", "held", "announced"}], most recent last
 _links_lock = threading.Lock()
 
 
@@ -956,6 +956,37 @@ def push_property_report(mac, prop_ids=STATE_REPORT_PROPS):
     link["queue"].put(frame)
     log(f"  push {mac} -> {link['peer']}: PROPERTY_REPORT tag=0 {report.hex()}")
     return link["peer"]
+
+
+ANNOUNCE_POLL_S = 3
+
+
+def _announce_new_devices_loop():
+    """Push discoveryResult for published-but-unadopted devices without
+    waiting for Protect's discoveryStart. service.js 7.4.119 onBridgeEvent ->
+    onDeviceDiscovery has no "scan active" gate: any valid discoveryResult on
+    an authorised bridge link creates the pending device. Each device is
+    announced once per link; adopting it clears the mark so a later
+    unadopt/remove gets it announced again."""
+    import time
+    while True:
+        time.sleep(ANNOUNCE_POLL_S)
+        try:
+            pending = [b for b in discovery_results()[1:] if not b["adopted"]]
+            adopted = {_norm_mac(b["mac"]) for b in discovery_results()[1:] if b["adopted"]}
+            with _links_lock:
+                links = [l for l in _links if l["handshake"].shared_secret is not None]
+            for link in links:
+                link["announced"] -= adopted
+                for body in pending:
+                    mac = _norm_mac(body["mac"])
+                    if mac in link["announced"]:
+                        continue
+                    link["announced"].add(mac)
+                    link["queue"].put(build_event_frame("discoveryResult", body))
+                    log(f"  announce {mac} -> {link['peer']}: discoveryResult body={body}")
+        except Exception as e:
+            log(f"  announce loop error: {e!r}")
 
 
 CONTROL_HOST, CONTROL_PORT = "127.0.0.1", 8572
@@ -1138,7 +1169,7 @@ def handle(conn, addr):
                     break
                 upgraded = True
                 link = {"peer": peer, "queue": queue.Queue(), "handshake": handshake,
-                        "held": set()}
+                        "held": set(), "announced": set()}
                 with _links_lock:
                     _links.append(link)
                 ws_buf = remainder
@@ -1172,6 +1203,7 @@ def main():
     start_control_server()
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_heartbeat=_on_ha_heartbeat, log=log).start()
+    threading.Thread(target=_announce_new_devices_loop, daemon=True).start()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
