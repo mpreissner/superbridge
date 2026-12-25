@@ -113,13 +113,19 @@ def read_device_state(cfg, device):
             if s in ("on", "off"):
                 fields[field] = s == "on"
     if sysid == 44694:
-        # One primary entity: its device_class says which alarm it raises.
+        # Protect keeps separate smoke and CO alarms. With a "co" entity,
+        # primary is smoke; alone, primary's device_class picks the alarm.
+        co_e = _role_entity(roles, "co")
         e = _role_entity(roles, "primary")
         if e:
             s, attrs = _fetch(cfg, e)
             if s in ("on", "off"):
-                co = attrs.get("device_class") in ("carbon_monoxide", "gas")
+                co = not co_e and attrs.get("device_class") in ("carbon_monoxide", "gas")
                 fields["co" if co else "smoke"] = s == "on"
+        if co_e:
+            s = _fetch_state(cfg, co_e)
+            if s in ("on", "off"):
+                fields["co"] = s == "on"
     e = _role_entity(roles, "temperature") if sysid == 44690 else None
     if e:
         s, attrs = _fetch(cfg, e)

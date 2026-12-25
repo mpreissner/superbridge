@@ -94,8 +94,12 @@ SUPERLINK_TEMPLATES = {
     "smoke_co": {
         "label": "Smoke/CO Sensor",
         "roles": {
-            "primary": {"label": "Smoke/CO detected", "required": True,
+            # Protect raises smoke and CO as separate alarms. Map a separate
+            # CO entity to "co"; with only "primary", its device_class decides.
+            "primary": {"label": "Smoke detected", "required": True,
                         "match": [("binary_sensor", {"smoke", "gas", "carbon_monoxide"})]},
+            "co": {"label": "CO detected", "required": False,
+                   "match": [("binary_sensor", {"carbon_monoxide", "gas"})]},
             "temperature": {"label": "Temperature", "required": False,
                             "match": [("sensor", {"temperature"})]},
             "battery": {"label": "Battery", "required": False,
