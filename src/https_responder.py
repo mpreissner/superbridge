@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import http.server, ssl, json, sys, datetime, os, subprocess
 
+import sb_config
+
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 443
 STATE_FILE = "/opt/superbridge/state.json"
 
@@ -29,13 +31,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self._log("GET")
         resp = {
-            "mac": "0200005342aa",
-            "host": "192.168.1.20",
+            "mac": sb_config.env("GATEWAY_MAC").replace(":", "").lower(),
+            "host": sb_config.env("GATEWAY_IP"),
             "type": "UP-SuperLink-US",
             "name": "USL Gateway",
             "model": "USL-GW",
             "firmwareVersion": "1.10.0",
-            "deviceId": "6b2d43c302306803e40fa722",
+            "deviceId": sb_config.identity("HTTPS")[0],
             "isAdopted": _is_adopted(),
             "isAdopting": False,
             "systemId": "0xae90",

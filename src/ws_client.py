@@ -30,10 +30,12 @@ So this client now:
 """
 import socket, ssl, sys, datetime, struct, json, time, os, secrets, base64, zlib, subprocess
 
-MAC = "02:00:00:53:42:f5"
+import sb_config
+
+MAC = sb_config.env("GATEWAY_MAC")
 MODEL = "UP-SuperLink-US"
 SYSID = "0xae90"
-ADVERTISE_IP = "192.168.1.20"
+ADVERTISE_IP = sb_config.env("GATEWAY_IP")
 
 # Probe step: advertise a nonzero lorabrd port so resolveLinkStationFeatureFlags
 # (service.js module 983266: hasLoraBridge = loraServicePort>0) has a reason to
@@ -49,8 +51,8 @@ LORA_BRIDGE_PORT = 8571
 # only bump this once we've actually audited that version's RPC/field surface in
 # service.js and updated dispatch_rpc/the payload builders to match it.
 FIRMWARE_VERSION = "1.23.0.0"
-DEVICE_ID = "a17e9c0e-4b6b-4e1a-9b2d-5f6c7d8e9f01"  # stable per-device id, like Keystone's store.state["device_id"]
-GUID = "6f3b6e7a-9c1d-4f2e-8a5b-1d2e3f4a5b6c"      # stable per-device GUID, like Keystone's AIPORT_GUID
+# Stable per-device id and GUID, like Keystone's store.state["device_id"] / AIPORT_GUID.
+DEVICE_ID, GUID = sb_config.identity("WS")
 
 # Persisted adopted/token state, mirroring Keystone's store.state["adopted"] /
 # store.state["management"]["token"] (aiport.py _run_loop / dispatch_rpc paramAgreement
@@ -480,7 +482,8 @@ def run_forever(host, port):
 
 
 if __name__ == "__main__":
-    host, port = sys.argv[1], int(sys.argv[2])
+    host = sys.argv[1] if len(sys.argv) > 1 else sb_config.env("CONSOLE_IP")
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else int(sb_config.env("CONSOLE_PORT", "7442"))
     if len(sys.argv) > 3:
         # A fresh adoption token was supplied on the command line (e.g. just
         # copied from 443.log): store it so run_forever picks it up, overwriting

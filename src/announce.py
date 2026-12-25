@@ -61,16 +61,20 @@ def build_packet(ip, mac, hostname, device_id, guid, fw="1.10.0"):
 
 
 if __name__ == "__main__":
-    target_ip = sys.argv[1]
-    target_port = int(sys.argv[2])
-    claimed_ip = sys.argv[3]
-    mac = sys.argv[4] if len(sys.argv) > 4 else "02:00:00:53:42:aa"
-    hostname = sys.argv[5] if len(sys.argv) > 5 else "USL Gateway"
-    device_id = sys.argv[6] if len(sys.argv) > 6 else "superbridge-0002"
-    guid = sys.argv[7] if len(sys.argv) > 7 else "11111111-2222-3333-4444-555555555555"
+    # Args override the env file: TARGET_IP TARGET_PORT CLAIMED_IP [MAC] [HOSTNAME] [DEVICE_ID] [GUID]
+    import sb_config
+    args = sys.argv[1:]
+    target_ip = args[0] if len(args) > 0 else sb_config.env("CONSOLE_IP")
+    target_port = int(args[1]) if len(args) > 1 else 10001
+    claimed_ip = args[2] if len(args) > 2 else sb_config.env("GATEWAY_IP")
+    mac = args[3] if len(args) > 3 else sb_config.env("GATEWAY_MAC")
+    hostname = args[4] if len(args) > 4 else sb_config.env("HOSTNAME_TAG", "USL Gateway")
+    env_device_id, env_guid = sb_config.identity("ANNOUNCE")
+    device_id = args[5] if len(args) > 5 else env_device_id
+    guid = args[6] if len(args) > 6 else env_guid
 
     pkt = build_packet(claimed_ip, mac, hostname, device_id, guid)
-    interval = float(os.environ.get("ANNOUNCE_INTERVAL", "0"))
+    interval = float(sb_config.env("ANNOUNCE_INTERVAL", "0"))
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     while True:
         try:

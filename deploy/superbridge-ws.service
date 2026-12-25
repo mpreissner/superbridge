@@ -4,8 +4,10 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+EnvironmentFile=/etc/superbridge/superbridge.env
+Environment=PYTHONUNBUFFERED=1
 Type=simple
-ExecStart=/usr/bin/python3 /opt/superbridge/ws_client.py 192.168.1.10 7442
+ExecStart=/usr/bin/python3 /opt/superbridge/ws_client.py ${CONSOLE_IP} ${CONSOLE_PORT}
 Restart=always
 RestartSec=2
 WorkingDirectory=/opt/superbridge

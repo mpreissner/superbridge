@@ -13,6 +13,8 @@ from cryptography import x509
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.serialization import Encoding
 
+import sb_config
+
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8381
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROCESS_START_TIME = time.time()
@@ -28,7 +30,9 @@ with open("/opt/superbridge/cert.pem", "rb") as f:
 _cert = x509.load_pem_x509_certificate(_cert_pem, default_backend())
 OUR_CERT_FINGERPRINT = hashlib.sha256(_cert.public_bytes(Encoding.DER)).digest()
 
-MAGIC_I = 0  # placeholder: the real value is extracted from service.js at install time
+# Fixed constant used by Protect in bridgeInfoGet nonce seeding; extracted
+# from the local Protect install at deploy time (protect_js.json).
+MAGIC_I = sb_config.protect_constants()["magic"]
 E_FUNC_DIR = "/opt/superbridge/crypto_helper"
 
 def S(n):
