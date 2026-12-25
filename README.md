@@ -21,6 +21,14 @@ Status: research. Nothing here has been verified against gateway hardware.
 | `superbridge-ws` | `ws_client.py` | persistent link to Protect (7442) |
 | `superbridge-lora` | `lora_gateway.py` | ucp4 LoRa bridge server (8571), HA-linked sensors, control API on 127.0.0.1:8572 |
 | `superbridge-admin` | `admin_server.py` | admin web UI: HA entities to SuperBridge devices |
+| `superbridge-ws-listener` | `ws_listener.py 8381` | bridge-v2 RPC listener (TLS 8381) |
+| `superbridge-announce` | `announce.py` | discovery broadcast to the console every 10 s; site values in `/etc/default/superbridge-announce` (see `deploy/superbridge-announce.env.example`) |
+
+The gateway dials out to the console on 7442; nothing listens on 7442 locally.
+
+**Not in this repo:** `lora_gateway.py` (via `bridge_handshake.py`) needs
+`/opt/superbridge/kdf/`, and `ws_listener.py` needs `/opt/superbridge/crypto_helper/`.
+Both hold JavaScript extracted from your own Protect install and must never be committed.
 
 ## Plan
 
