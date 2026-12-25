@@ -216,6 +216,82 @@ USL_ENTRY_SUPPORTED_PROPERTIES = [
 # DEVICE_INFO_REQUEST, PROPERTY_REQUEST, PROPERTY_SET.
 USL_ENTRY_SUPPORTED_MESSAGE_IDS = [4, 6, 7, 8, 9, 11, 14]
 
+MSG_PING_REQUEST = 4
+MSG_PING_RESPONSE = 5
+MSG_PROPERTY_REQUEST = 11
+MSG_PROPERTY_REPORT = 12
+MSG_PROPERTY_SET = 14
+
+PROP_UPTIME = 1
+PROP_BATTERY = 3
+PROP_REPORT_INTERVAL = 13
+PROP_ENTRY_DETECTED = 15
+PROP_ENTRY_CONFIG = 16
+PROP_FIRMWARE_VERSION = 17
+PROP_TAMPER_DETECTED = 20
+PROP_TAMPER_CONFIG = 21
+
+# Fixed value sizes, from the same table we advertise in DEVICE_INFO_REPORT.
+# Protect parses PROPERTY_REPORT/PROPERTY_SET as repeated
+# [propertyId u8][channel u8][value(size)], size from that table.
+PROPERTY_SIZES = {pid: size for pid, _ch, size in USL_ENTRY_SUPPORTED_PROPERTIES}
+
+FW_VERSION = (1, 0, 0, 1)  # major, minor, patch, buildId
+_PROBE_START = None  # set in main(); UPTIME counts from probe start
+
+
+def _default_property_value(mac, prop_id):
+    """Current value bytes for a property, ground-truthed layouts from
+    service.js module 192795's decoders."""
+    import time
+    entry = _load_sensors().get(_norm_mac(mac), {})
+    stored = entry.get("props", {}).get(str(prop_id))
+    if stored is not None:
+        return bytes.fromhex(stored)
+    if prop_id == PROP_UPTIME:
+        up = int(time.monotonic() - (_PROBE_START or time.monotonic()))
+        return struct.pack(">I", up)
+    if prop_id == PROP_BATTERY:
+        # charge %, voltage mV u16BE, flags (bit0 low, bit1 plugged, bit2 charging)
+        return struct.pack(">BHB", 100, 3000, 0)
+    if prop_id == PROP_REPORT_INTERVAL:
+        return struct.pack(">H", 300)
+    if prop_id == PROP_ENTRY_DETECTED:
+        return bytes([1 if entry.get("entry_open") else 0])
+    if prop_id in (PROP_ENTRY_CONFIG, PROP_TAMPER_CONFIG):
+        return bytes([0x01])  # bit0 enabled
+    if prop_id == PROP_FIRMWARE_VERSION:
+        return struct.pack(">HHHI", *FW_VERSION)
+    if prop_id == PROP_TAMPER_DETECTED:
+        return bytes([0])
+    return None
+
+
+def decode_properties(payload: bytes):
+    """Parse [propertyId][channel][value] triples. Stops at an unknown
+    property, as Protect's own decoder does."""
+    out, i = [], 0
+    while i + 2 <= len(payload):
+        pid, ch = payload[i], payload[i + 1]
+        size = PROPERTY_SIZES.get(pid)
+        if size is None:
+            break
+        i += 2
+        if size == 0:
+            size = payload[i]
+            i += 1
+        out.append((pid, ch, payload[i:i + size]))
+        i += size
+    return out
+
+
+def encode_property_report(message_tag: int, props) -> bytes:
+    body = b""
+    for pid, ch, value in props:
+        assert len(value) == PROPERTY_SIZES[pid], (pid, value)
+        body += bytes([pid, ch]) + value
+    return bytes([MSG_PROPERTY_REPORT, message_tag]) + body
+
 BIND_HOST = "0.0.0.0"
 BIND_PORT = 8571
 CERT = "/opt/superbridge/cert.pem"
@@ -543,6 +619,43 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     # expectDeviceResponse:false, then disconnects the device.
                     log(f"  [{peer}] LORA: FACTORY_RESET tag={msg_tag} -> sensor unadopted")
                     set_sensor_state(params.get("mac"), adopted=False, pending=False)
+                elif msg_id in (MSG_PROPERTY_REQUEST, MSG_PROPERTY_SET, MSG_PING_REQUEST):
+                    mac = params.get("mac")
+                    if msg_id == MSG_PING_REQUEST:
+                        resp = bytes([MSG_PING_RESPONSE, msg_tag]) + raw[2:]
+                        log(f"  [{peer}] LORA: PING_REQUEST tag={msg_tag} -> PING_RESPONSE")
+                    elif msg_id == MSG_PROPERTY_REQUEST:
+                        wanted = list(raw[2:])
+                        props = []
+                        for pid in wanted:
+                            v = _default_property_value(mac, pid)
+                            if v is None:
+                                log(f"  [{peer}] LORA: PROPERTY_REQUEST asks unsupported property {pid}, skipped")
+                                continue
+                            props.append((pid, 0, v))
+                        resp = encode_property_report(msg_tag, props)
+                        log(f"  [{peer}] LORA: PROPERTY_REQUEST tag={msg_tag} ids={wanted} "
+                            f"-> PROPERTY_REPORT {resp[2:].hex()}")
+                    else:
+                        # Every PROPERTY_SET caller only awaits resolution
+                        # (deviceRequest resolves on any reply with the tag),
+                        # so echo the applied values as a PROPERTY_REPORT:
+                        # that both resolves and updates Protect's state.
+                        props = decode_properties(raw[2:])
+                        entry = _load_sensors().get(_norm_mac(mac), {})
+                        stored = dict(entry.get("props", {}))
+                        for pid, ch, value in props:
+                            if ch == 0:
+                                stored[str(pid)] = value.hex()
+                        set_sensor_state(mac, props=stored)
+                        resp = encode_property_report(msg_tag, props)
+                        log(f"  [{peer}] LORA: PROPERTY_SET tag={msg_tag} "
+                            f"{[(p, c, v.hex()) for p, c, v in props]} -> echo PROPERTY_REPORT")
+                    sendmessage_reply_event = {
+                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "data": resp.hex(),
+                        "signal": {"rssi": -60, "snr": 10},
+                    }
                 else:
                     log(f"  [{peer}] LORA: unhandled messageId={msg_id} tag={msg_tag}, "
                         f"ack-only (no messageReceived event sent)")
@@ -756,6 +869,9 @@ def handle(conn, addr):
 
 
 def main():
+    global _PROBE_START
+    import time
+    _PROBE_START = time.monotonic()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
