@@ -1,8 +1,9 @@
 """Links published SuperBridge devices (entity_map.json, edited in the admin
 UI) to the virtual LoRa sensors lora_gateway presents to Protect.
 
-Each published door_window device becomes one USL-Entry sensor whose MAC is
-derived from the device id, and whose entry/tamper/battery state follows
+Each published device becomes one USL sensor of its type (door_window ->
+USL Entry, motion -> USL Motion, water_leak -> USL Environmental, smoke_co ->
+USL Smoke) whose MAC is derived from the device id, and whose state follows
 its mapped Home Assistant entities. HA is polled over REST (no WebSocket
 library on the gateway); a changed value is written to sensor state and
 pushed to Protect as an unsolicited PROPERTY_REPORT.
@@ -24,9 +25,18 @@ HEARTBEAT_SECONDS = 300  # matches the REPORT_INTERVAL the sensor reports
 # then the device's 8-hex-digit id: stable across restarts and renames.
 MAC_PREFIX = "0253"
 
-# superlink_type -> (Protect sysId, roles we follow). 44692 is USL-Entry-US
-# (service.js module 38067, SENSOR_TYPES) - the only type we emulate so far.
-LINKED_TYPES = {"door_window": 44692}
+# superlink_type -> Protect sysId (service.js module 38067, SENSOR_TYPES).
+LINKED_TYPES = {
+    "door_window": 44692,  # USL-Entry-US
+    "motion": 44707,       # USL-Motion-US
+    "water_leak": 44690,   # USL-Environmental-US (leak is its LEAK_DETECTED)
+    "smoke_co": 44694,     # USL-Smoke-US (smoke + CO alarms)
+}
+
+# Test sensors: advertised like published devices but backed by no HA
+# entities; their state is set through lora_gateway's control endpoint.
+# Remove an entry (and the sensor from Protect) once real devices exist.
+TEST_SENSORS_FILE = "/opt/superbridge/test_sensors.json"
 
 
 def _load_json(path, default):
@@ -55,17 +65,33 @@ def linked_devices():
     return out
 
 
+def test_sensors():
+    """[{mac, sysid, name}] from TEST_SENSORS_FILE, known sysIds only."""
+    out = []
+    for e in _load_json(TEST_SENSORS_FILE, {}).get("sensors", []):
+        mac = str(e.get("mac", "")).replace(":", "").upper()
+        if len(mac) == 12 and e.get("sysid") in LINKED_TYPES.values():
+            out.append({"mac": mac, "sysid": e["sysid"], "name": e.get("name", "")})
+    return out
+
+
 def linked_device(mac):
     mac = mac.replace(":", "").upper()
     return next((d for d in linked_devices() if d["mac"] == mac), None)
 
 
-def _fetch_state(cfg, entity_id):
+def _fetch(cfg, entity_id):
+    """(state, attributes) of an entity."""
     req = urllib.request.Request(
         cfg["base_url"].rstrip("/") + "/api/states/" + entity_id,
         headers={"Authorization": "Bearer " + cfg["token"]})
     with urllib.request.urlopen(req, timeout=5) as r:
-        return json.load(r)["state"]
+        obj = json.load(r)
+    return obj["state"], obj.get("attributes", {})
+
+
+def _fetch_state(cfg, entity_id):
+    return _fetch(cfg, entity_id)[0]
 
 
 def _role_entity(roles, role):
@@ -76,13 +102,34 @@ def _role_entity(roles, role):
 def read_device_state(cfg, device):
     """Sensor-state fields from HA. Roles whose entity is missing,
     unavailable or unknown are left out so the last good value stays."""
-    roles, fields = device["roles"], {}
-    for role, field in (("primary", "entry_open"), ("tamper", "tamper")):
+    roles, fields, sysid = device["roles"], {}, device["sysid"]
+    binary = {44692: (("primary", "entry_open"), ("tamper", "tamper")),
+              44707: (("primary", "motion"),),
+              44690: (("primary", "leak"),)}.get(sysid, ())
+    for role, field in binary:
         e = _role_entity(roles, role)
         if e:
             s = _fetch_state(cfg, e)
             if s in ("on", "off"):
                 fields[field] = s == "on"
+    if sysid == 44694:
+        # One primary entity: its device_class says which alarm it raises.
+        e = _role_entity(roles, "primary")
+        if e:
+            s, attrs = _fetch(cfg, e)
+            if s in ("on", "off"):
+                co = attrs.get("device_class") in ("carbon_monoxide", "gas")
+                fields["co" if co else "smoke"] = s == "on"
+    e = _role_entity(roles, "temperature") if sysid == 44690 else None
+    if e:
+        s, attrs = _fetch(cfg, e)
+        try:
+            t = float(s)
+            if attrs.get("unit_of_measurement") == "\u00b0F":
+                t = (t - 32) * 5 / 9
+            fields["temp"] = round(t, 2)
+        except ValueError:
+            pass
     e = _role_entity(roles, "battery")
     if e:
         s = _fetch_state(cfg, e)

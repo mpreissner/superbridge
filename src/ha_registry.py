@@ -11,7 +11,7 @@ The device registry is only reachable over HA's WebSocket API
 has no websocket library, so a minimal stdlib client is used.
 
 A device is disabled only if all of these hold:
-  - one of its connections is ("mac", <MAC of a published linked sensor>)
+  - one of its connections is ("mac", <MAC of a published or test sensor>)
   - its manufacturer is Ubiquiti
   - it has not been disabled by this module before (STATE_FILE).
 The last check means a device you re-enable by hand stays enabled.
@@ -130,7 +130,7 @@ def disable_once(log):
     cfg = ha_link._load_json(ha_link.HA_CONFIG_FILE, {})
     if not cfg.get("base_url") or not cfg.get("token"):
         return []
-    macs = {_mac_colons(d["mac"]) for d in ha_link.linked_devices()}
+    macs = {_mac_colons(d["mac"]) for d in ha_link.linked_devices() + ha_link.test_sensors()}
     if not macs:
         return []
     handled = _load_state()
