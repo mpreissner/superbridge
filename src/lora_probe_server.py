@@ -214,7 +214,7 @@ USL_ENTRY_SUPPORTED_PROPERTIES = [
 # Messages this simulated device accepts as downlinks, per the MessageId
 # enum in module 70666: PING_REQUEST, REBOOT, FACTORY_RESET, LOCATE,
 # DEVICE_INFO_REQUEST, PROPERTY_REQUEST, PROPERTY_SET.
-USL_ENTRY_SUPPORTED_MESSAGE_IDS = [4, 6, 7, 8, 9, 11, 14]
+USL_ENTRY_SUPPORTED_MESSAGE_IDS = [4, 6, 7, 8, 9, 11, 14, 15, 17]  # + FIRMWARE_UPDATE_START, FIRMWARE_CHUNK_RESPONSE
 
 MSG_PING_REQUEST = 4
 MSG_PING_RESPONSE = 5
@@ -237,6 +237,71 @@ PROP_TAMPER_CONFIG = 21
 PROPERTY_SIZES = {pid: size for pid, _ch, size in USL_ENTRY_SUPPORTED_PROPERTIES}
 
 FW_VERSION = (1, 0, 0, 1)  # major, minor, patch, buildId
+
+# Firmware OTA, ground-truthed from service.js module 756697 (deviceUpdate)
+# and module 70666's codecs. Protect sends FIRMWARE_UPDATE_START{size u32BE};
+# the device answers every message with FIRMWARE_CHUNK_REQUEST{size u32BE,
+# offset u32BE, status u8}; on CONTINUE Protect replies FIRMWARE_CHUNK_RESPONSE
+# {offset u32BE, chunk}. COMPLETED ends the transfer: Protect waits 5 s,
+# sends DEVICE_INFO_REQUEST and marks the device upToDate. Total bytes
+# requested may not exceed 2*size.
+MSG_FIRMWARE_UPDATE_START = 15
+MSG_FIRMWARE_CHUNK_REQUEST = 16
+MSG_FIRMWARE_CHUNK_RESPONSE = 17
+FW_CHUNK_CONTINUE, FW_CHUNK_ERROR, FW_CHUNK_COMPLETED = 0, 1, 2
+FW_MAX_CHUNK = 239 - 4  # max LoRa payload minus the offset field
+FW_CAPTURE_DIR = "/opt/superbridge/captures"  # Ubiquiti firmware: never commit
+_fw_transfers = {}  # norm mac -> {"size": int, "buf": bytearray, "received": int}
+
+
+def encode_fw_chunk_request(message_tag, size, offset, status):
+    return bytes([MSG_FIRMWARE_CHUNK_REQUEST, message_tag]) + struct.pack(">IIB", size, offset, status)
+
+
+def sensor_fw_version(mac):
+    v = _load_sensors().get(_norm_mac(mac), {}).get("fw_version")
+    return tuple(v) if v else FW_VERSION
+
+
+def handle_firmware_message(mac, msg_id, msg_tag, payload):
+    """Return the FIRMWARE_CHUNK_REQUEST reply for a START or CHUNK_RESPONSE."""
+    import os, time, hashlib as _h
+    key = _norm_mac(mac)
+    if msg_id == MSG_FIRMWARE_UPDATE_START:
+        size = struct.unpack(">I", payload[:4])[0]
+        if size == 0:
+            log(f"  LORA FW: {key} UPDATE_START size=0 -> ERROR")
+            return encode_fw_chunk_request(msg_tag, 0, 0, FW_CHUNK_ERROR)
+        _fw_transfers[key] = {"size": size, "buf": bytearray(size), "received": 0,
+                              "started": time.time()}
+        log(f"  LORA FW: {key} UPDATE_START size={size}")
+        return encode_fw_chunk_request(msg_tag, min(FW_MAX_CHUNK, size), 0, FW_CHUNK_CONTINUE)
+
+    t = _fw_transfers.get(key)
+    offset = struct.unpack(">I", payload[:4])[0]
+    chunk = payload[4:]
+    if t is None or offset + len(chunk) > t["size"] or not chunk:
+        log(f"  LORA FW: {key} bad CHUNK_RESPONSE offset={offset} len={len(chunk)} "
+            f"transfer={'none' if t is None else t['size']} -> ERROR")
+        _fw_transfers.pop(key, None)
+        return encode_fw_chunk_request(msg_tag, 0, offset, FW_CHUNK_ERROR)
+    t["buf"][offset:offset + len(chunk)] = chunk
+    t["received"] += len(chunk)
+    nxt = offset + len(chunk)
+    if nxt < t["size"]:
+        if (nxt // FW_MAX_CHUNK) % 50 == 0:
+            log(f"  LORA FW: {key} progress {nxt}/{t['size']}")
+        return encode_fw_chunk_request(msg_tag, min(FW_MAX_CHUNK, t["size"] - nxt), nxt,
+                                       FW_CHUNK_CONTINUE)
+    _fw_transfers.pop(key, None)
+    data = bytes(t["buf"])
+    os.makedirs(FW_CAPTURE_DIR, exist_ok=True)
+    path = os.path.join(FW_CAPTURE_DIR, f"{key}-{int(time.time())}.ota")
+    with open(path, "wb") as f:
+        f.write(data)
+    log(f"  LORA FW: {key} transfer COMPLETED size={len(data)} "
+        f"sha256={_h.sha256(data).hexdigest()} in {time.time() - t['started']:.1f}s -> {path}")
+    return encode_fw_chunk_request(msg_tag, 0, t["size"], FW_CHUNK_COMPLETED)
 _PROBE_START = None  # set in main(); UPTIME counts from probe start
 
 
@@ -261,7 +326,7 @@ def _default_property_value(mac, prop_id):
     if prop_id in (PROP_ENTRY_CONFIG, PROP_TAMPER_CONFIG):
         return bytes([0x01])  # bit0 enabled
     if prop_id == PROP_FIRMWARE_VERSION:
-        return struct.pack(">HHHI", *FW_VERSION)
+        return struct.pack(">HHHI", *sensor_fw_version(mac))
     if prop_id == PROP_TAMPER_DETECTED:
         return bytes([0])
     return None
@@ -597,11 +662,12 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                 elif msg_id == MSG_DEVICE_INFO_REQUEST:
                     mac_hex = (params.get("mac") or "DEADBEEF0001")
                     anon_id = hashlib.sha256(mac_hex.encode("ascii")).digest()[:16]
+                    fw_maj, fw_min, fw_pat, fw_bld = sensor_fw_version(mac_hex)
                     report = encode_device_info_report(
                         msg_tag,
                         device_type=TEST_DISCOVERY_DEVICE["ssid"],
-                        fw_major=1, fw_minor=0, fw_patch=0,
-                        fw_build_id=1,
+                        fw_major=fw_maj, fw_minor=fw_min, fw_patch=fw_pat,
+                        fw_build_id=fw_bld,
                         hw_revision=1,
                         anonymous_device_id=anon_id,
                         supported_message_ids=USL_ENTRY_SUPPORTED_MESSAGE_IDS,
@@ -619,6 +685,13 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     # expectDeviceResponse:false, then disconnects the device.
                     log(f"  [{peer}] LORA: FACTORY_RESET tag={msg_tag} -> sensor unadopted")
                     set_sensor_state(params.get("mac"), adopted=False, pending=False)
+                elif msg_id in (MSG_FIRMWARE_UPDATE_START, MSG_FIRMWARE_CHUNK_RESPONSE):
+                    resp = handle_firmware_message(params.get("mac"), msg_id, msg_tag, raw[2:])
+                    sendmessage_reply_event = {
+                        "mac": TEST_DISCOVERY_DEVICE["mac"],
+                        "data": resp.hex(),
+                        "signal": {"rssi": -60, "snr": 10},
+                    }
                 elif msg_id in (MSG_PROPERTY_REQUEST, MSG_PROPERTY_SET, MSG_PING_REQUEST):
                     mac = params.get("mac")
                     if msg_id == MSG_PING_REQUEST:
