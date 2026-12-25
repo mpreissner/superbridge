@@ -68,12 +68,35 @@ offer a rollback if the health check fails.
 (mode 600). Passwords and tokens are redacted; IPs, MACs and CT IDs are kept.
 Read it, then send it with any bug report.
 
-**Internet** is needed only while packages install (Debian mirrors), never at
-runtime. The script checks it from the container first and, if it is blocked,
-offers to retry, to use a temporary install network, or to abort. At the end it
-lists the firewall paths SuperBridge does need: container → NVR TCP 7442 and
-UDP 10001 (TCP 22 for the Protect JS), NVR → container TCP 443, 8381, 8571 and
-UDP 10001, container → Home Assistant, and you → TCP 8099.
+**Internet** is needed while packages install (Debian mirrors) and to refresh
+the sensor firmware catalogue (see below). The script checks it from the
+container first and, if it is blocked, offers to retry, to use a temporary
+install network, or to abort. At the end it lists the firewall paths SuperBridge
+needs: container → NVR TCP 7442 and UDP 10001 (TCP 22 for the Protect JS),
+NVR → container TCP 443, 8381, 8571 and UDP 10001, container → Home Assistant,
+you → TCP 8099, and optionally container → `fw-update.ui.com` HTTPS.
+
+**Sensor firmware updates and the catalogue.** Protect pushes a firmware image to
+a sensor but never says which version it is. SuperBridge finds out by matching the
+image's md5 against a local copy of Ubiquiti's firmware catalogue
+(`/opt/superbridge/fw_catalog.json`, fetched from `fw-update.ui.com`). If an image
+isn't in that copy and the container can't reach `fw-update.ui.com`, the sensor
+keeps its old version. Protect then pushes the same update again every ~25
+seconds and keeps reporting an update as available. Pick one:
+
+- allow HTTPS from the container to `fw-update.ui.com` (only that host is
+  needed), or
+- whenever Protect shows a sensor update, re-run the deploy script on the node and
+  choose Upgrade (the same version is fine). It refreshes the catalogue, moving the
+  container to the temporary install network for a minute or two if
+  `fw-update.ui.com` is blocked, and installs whatever SuperBridge code is in the
+  script's folder. Do it before updating the sensors in Protect. If Protect
+  already pushed, the upgrade fixes those sensors too: on restart, SuperBridge
+  looks up each sensor's last received image in the fresh catalogue.
+
+Inside the container, `install.sh --refresh-catalog` (from a bundle) or
+`python3 /opt/superbridge/fw_catalog.py refresh` does the same refresh by hand;
+then `systemctl restart superbridge-lora` to re-check already-updated sensors.
 
 Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
 container, to copy `service.js`), and a static IP or DHCP reservation for the

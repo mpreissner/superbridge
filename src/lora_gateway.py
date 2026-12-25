@@ -97,6 +97,7 @@ from OpenSSL import SSL, crypto
 from nacl.public import PrivateKey
 
 import bridge_handshake
+import fw_catalog
 import ha_link
 import ha_registry
 
@@ -396,42 +397,53 @@ def handle_firmware_message(mac, msg_id, msg_tag, payload):
 # The OTA never carries its version (module 756697 sends only size + chunks)
 # and the image has no plaintext version. Protect's own catalogue is the
 # firmware update service (config/default.json firmwareUpdatesUrl.prod,
-# queried by module 248501 with these eq~~ filters); every record carries the
-# image md5, so the md5 of what we received names the version we installed.
-FUS_URL = "https://fw-update.ui.com/api/firmware-latest"
-FUS_PLATFORM = "st50h"  # every USL type in module 38067
-
-
-def lookup_firmware_version(image, product, platform=FUS_PLATFORM, timeout=4):
-    """(major, minor, patch) of the FUS record whose md5 matches image, else None."""
-    import re, urllib.parse, urllib.request
-    md5 = hashlib.md5(image).hexdigest()
-    q = urllib.parse.urlencode([("filter", f"eq~~product~~{product}"),
-                                ("filter", f"eq~~platform~~{platform}"),
-                                ("filter", "eq~~channel~~release")])
-    req = urllib.request.Request(f"{FUS_URL}?{q}", headers={"User-Agent": "SuperBridge"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        records = json.load(r).get("_embedded", {}).get("firmware", [])
-    for rec in records:
-        if (rec.get("md5") or "").lower() == md5:
-            m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", rec.get("version", ""))
-            if m:
-                return tuple(int(x) for x in m.groups())
-    return None
+# queried by module 248501 with eq~~ filters); every record carries the image
+# md5, so the md5 of what we received names the version we installed.
+# fw_catalog keeps a local copy for Protect VLANs without internet.
+FW_HELP = ("Refresh the firmware catalogue: re-run the SuperBridge deploy script's"
+           " upgrade on the Proxmox node, or allow HTTPS to fw-update.ui.com."
+           " Until then Protect keeps re-pushing this update.")
 
 
 def _apply_installed_version(key, image):
     try:
-        ver = lookup_firmware_version(image, sensor_profile(_sensor_sysid(key))["product"])
+        ver, source = fw_catalog.version_for(image, sensor_profile(_sensor_sysid(key))["product"])
     except Exception as e:
-        log(f"  LORA FW: {key} version lookup failed: {e!r}; keeping {sensor_fw_version(key)}")
+        log(f"  LORA FW: {key} image md5 {hashlib.md5(image).hexdigest()} not in the local"
+            f" firmware catalogue and fw-update.ui.com unreachable ({e!r});"
+            f" keeping {sensor_fw_version(key)}. {FW_HELP}")
         return
     if ver is None:
         log(f"  LORA FW: {key} no catalogue match for md5 "
-            f"{hashlib.md5(image).hexdigest()}; keeping {sensor_fw_version(key)}")
+            f"{hashlib.md5(image).hexdigest()}; keeping {sensor_fw_version(key)}. {FW_HELP}")
         return
     set_sensor_state(key, fw_version=[*ver, 0])
-    log(f"  LORA FW: {key} installed firmware is {'.'.join(map(str, ver))}")
+    log(f"  LORA FW: {key} installed firmware is {'.'.join(map(str, ver))} (from {source})")
+
+
+def _resolve_captured_firmware():
+    """At start: name each sensor's newest captured image from the local catalogue.
+
+    A capture exists only after a COMPLETED transfer, so it is what the sensor
+    runs. Fixes sensors whose push completed while the catalogue was stale."""
+    import glob, os
+    for key in _load_sensors():
+        paths = sorted(glob.glob(os.path.join(FW_CAPTURE_DIR, f"{key}-*.ota")),
+                       key=lambda p: int(p.rsplit("-", 1)[1].split(".")[0] or 0))
+        if not paths:
+            continue
+        try:
+            with open(paths[-1], "rb") as f:
+                ver = fw_catalog.lookup(hashlib.md5(f.read()).hexdigest())
+        except OSError:
+            continue
+        was = sensor_fw_version(key)
+        if ver and tuple(ver) > tuple(was[:3]):
+            set_sensor_state(key, fw_version=[*ver, 0])
+            log(f"  LORA FW: {key} captured image is {'.'.join(map(str, ver))} per the"
+                f" firmware catalogue; was {'.'.join(map(str, was[:3]))}")
+
+
 _START = None  # set in main() (wall clock); UPTIME fallback when a sensor has no booted_at
 
 
@@ -1565,6 +1577,7 @@ def main():
     import time
     _START = time.time()
     _resync_changed_profiles()
+    _resolve_captured_firmware()
     start_control_server()
     ha_link.HALink(current=lambda mac: _load_sensors().get(_norm_mac(mac), {}),
                    on_change=_on_ha_change, on_availability=_on_ha_availability,
