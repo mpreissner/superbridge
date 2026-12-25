@@ -161,7 +161,7 @@ Every prompt shows a default in brackets, and the answer is validated before mov
 
 ## Install network
 
-Many sites block the internet from the Protect VLAN. SuperBridge needs none at runtime: only `apt` needs the Debian mirrors, once, during install.
+Many sites block the internet from the Protect VLAN. Install needs the Debian mirrors for `apt`, and that is what the install network is for. At runtime only sensor firmware updates need the internet ([below](#sensor-firmware-updates)), and the install network can't help with them.
 
 - The CT is created with its final MAC on the install network (bridge/VLAN/IP of the user's choice), packages are installed, then `net0` is replaced with the Protect network's and the CT restarted. Nothing but `net0` changes.
 - With the direct path ("has internet, or not sure"), a failed mirror check offers retry (after fixing firewall/DNS), a temporary install network, or abort. Choosing the install network there needs no restart of the prompts.
@@ -180,6 +180,13 @@ Printed at the end of every deploy and upgrade:
 | CT → Home Assistant | the HA URL's port | if HA is configured |
 | admin → CT | TCP 8099 | admin UI |
 | CT → internet | HTTP to Debian mirrors | install, and upgrades that add packages |
+| CT → `fw-update.ui.com` | HTTPS | whenever Protect updates sensor firmware |
+
+### Sensor firmware updates
+
+An OTA never states its version. After a transfer completes, `lora_gateway` matches the image md5 against the firmware update service. If the service can't be reached, the sensor keeps its old version, and Protect re-pushes the same image about every 25 s and keeps flagging an update. Protect's Integration API does not expose firmware versions for sensors (checked on Protect 7.4.119), and an API key is refused on the private API, so the NVR can't answer either.
+
+The closing notes say so with a warning. The user either allows `fw-update.ui.com` permanently, or opens it while sensors update. A VLAN hop doesn't work: it changes `GATEWAY_IP`, and the lookup needs Protect and the internet at the same moment.
 
 ## Protect JavaScript extraction
 

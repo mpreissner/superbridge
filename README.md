@@ -68,12 +68,28 @@ offer a rollback if the health check fails.
 (mode 600). Passwords and tokens are redacted; IPs, MACs and CT IDs are kept.
 Read it, then send it with any bug report.
 
-**Internet** is needed only while packages install (Debian mirrors), never at
-runtime. The script checks it from the container first and, if it is blocked,
-offers to retry, to use a temporary install network, or to abort. At the end it
-lists the firewall paths SuperBridge does need: container → NVR TCP 7442 and
-UDP 10001 (TCP 22 for the Protect JS), NVR → container TCP 443, 8381, 8571 and
-UDP 10001, container → Home Assistant, and you → TCP 8099.
+**Internet** is needed while packages install (Debian mirrors) and whenever
+Protect updates sensor firmware (see below). The script checks it from the
+container first and, if it is blocked, offers to retry, to use a temporary
+install network, or to abort. At the end it lists the firewall paths SuperBridge
+needs: container → NVR TCP 7442 and UDP 10001 (TCP 22 for the Protect JS),
+NVR → container TCP 443, 8381, 8571 and UDP 10001, container → Home Assistant,
+container → `fw-update.ui.com` HTTPS, and you → TCP 8099.
+
+**Sensor firmware updates need internet.** Protect pushes a firmware image to a
+sensor but never says which version it is. SuperBridge finds out by matching the
+image's md5 against Ubiquiti's firmware catalogue at `fw-update.ui.com`. If the
+container can't reach it, the sensor keeps its old version (1.0.0 for a new
+sensor). Protect then pushes the same update again every ~25 seconds and keeps
+reporting an update as available. Pick one:
+
+- allow HTTPS from the container to `fw-update.ui.com` permanently (only that
+  host is needed), or
+- allow it while sensors update in Protect, and block it again once they all
+  show the new version.
+
+Moving the container to another VLAN for updates does not work. It changes the
+gateway's IP, and the push needs Protect and the internet at the same time.
 
 Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
 container, to copy `service.js`), and a static IP or DHCP reservation for the

@@ -424,7 +424,9 @@ def _apply_installed_version(key, image):
     try:
         ver = lookup_firmware_version(image, sensor_profile(_sensor_sysid(key))["product"])
     except Exception as e:
-        log(f"  LORA FW: {key} version lookup failed: {e!r}; keeping {sensor_fw_version(key)}")
+        log(f"  LORA FW: {key} version lookup failed: {e!r}; keeping {sensor_fw_version(key)}."
+            f" Sensor firmware updates need HTTPS to fw-update.ui.com; until it is reachable"
+            f" Protect will keep re-pushing this update.")
         return
     if ver is None:
         log(f"  LORA FW: {key} no catalogue match for md5 "

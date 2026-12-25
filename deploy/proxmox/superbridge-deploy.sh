@@ -709,14 +709,22 @@ do_new() {
 
 network_notes() {
     say ""
-    say "Network: SuperBridge needs no internet access to run. If your firewall sits"
-    say "between these, allow (from this container unless noted):"
+    say "Network: if your firewall sits between these, allow (from this container"
+    say "unless noted):"
     say "  - to the NVR $NVR_IP: TCP 7442 and UDP 10001 always, TCP 22 when the Protect JS is (re-)read"
     say "  - from the NVR to this container: TCP 443, 8381, 8571 and UDP 10001 (same VLAN: nothing to do)"
     [[ -n ${HA_URL:-} ]] && say "  - to Home Assistant: $HA_URL"
     say "  - from your admin machine to this container: TCP 8099 (admin UI)"
-    say "Outbound internet is needed again only for apt updates; upgrades with new"
-    say "packages offer the temporary install network again."
+    say "  - to the internet: HTTPS to fw-update.ui.com whenever Protect updates sensor firmware"
+    warn "Sensor firmware updates need HTTPS from this container to fw-update.ui.com."
+    say "  SuperBridge looks up the version of each image Protect pushes there. Blocked,"
+    say "  the sensor keeps its old version, and Protect pushes the same update again"
+    say "  every ~25 s and keeps reporting an update available. Either allow that host"
+    say "  permanently, or allow it while sensors update in Protect and block it again"
+    say "  after. Moving the container to another VLAN instead does not work: it changes"
+    say "  the gateway's IP and Protect loses it."
+    say "Apt updates also need internet; upgrades with new packages offer the"
+    say "temporary install network again."
 }
 
 # ------------------------------------------------------------------ upgrade
