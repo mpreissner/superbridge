@@ -100,6 +100,9 @@ DEFINING_ROLES = {
     44690: ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
 }
 UNAVAILABLE = (None, "unavailable", "unknown")
+# Synthetic temperature for a freeze binary_sensor in the temperature role.
+FREEZE_TEMP_C = 1.67      # 35 °F
+NO_FREEZE_TEMP_C = 15.56  # 60 °F
 
 
 class _Reader:
@@ -169,7 +172,14 @@ def read_device_state(cfg, device):
             if s in ("on", "off"):
                 fields["co"] = s == "on"
     e = _role_entity(roles, "temperature") if sysid == 44690 else None
-    if e:
+    if e and e.startswith("binary_sensor."):
+        # Freeze sensor, no thermometer: report a reading on the matching side
+        # of typical freeze trip points (Ring trips below ~40 °F), so Protect
+        # thresholds between the two values follow the freeze state.
+        s, _ = r.fetch("temperature", e)
+        if s in ("on", "off"):
+            fields["temp"] = FREEZE_TEMP_C if s == "on" else NO_FREEZE_TEMP_C
+    elif e:
         s, attrs = r.fetch("temperature", e)
         try:
             t = float(s)

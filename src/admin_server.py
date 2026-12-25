@@ -94,8 +94,11 @@ SUPERLINK_TEMPLATES = {
                         "match": [("binary_sensor", {"moisture"})]},
             "leak_ext": {"label": "Leak detected (external probe)", "required": False,
                          "match": [("binary_sensor", {"moisture"})]},
-            "temperature": {"label": "Temperature", "required": False,
-                            "match": [("sensor", {"temperature"})]},
+            # A freeze binary_sensor (device_class cold, e.g. Ring flood/freeze)
+            # stands in for a thermometer with synthetic readings (ha_link).
+            "temperature": {"label": "Temperature (or freeze sensor)", "required": False,
+                            "match": [("sensor", {"temperature"}),
+                                      ("binary_sensor", {"cold"})]},
             "humidity": {"label": "Humidity", "required": False,
                          "match": [("sensor", {"humidity"})]},
             "illuminance": {"label": "Ambient light (lux)", "required": False,
