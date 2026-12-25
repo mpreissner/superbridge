@@ -1,0 +1,16 @@
+[Unit]
+Description=SuperBridge avclient/secure_transfer WS client (persistent)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/ws_client.py 192.168.1.10 7442
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+StandardOutput=append:/opt/superbridge/ws_client.log
+StandardError=append:/opt/superbridge/ws_client.log
+
+[Install]
+WantedBy=multi-user.target

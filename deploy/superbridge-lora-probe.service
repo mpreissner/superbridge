@@ -1,0 +1,14 @@
+[Unit]
+Description=SuperBridge LoRa-bridge port 8571 probe listener (log-only)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/lora_probe_server.py
+Restart=always
+RestartSec=2
+StandardOutput=append:/var/log/superbridge-lora-probe.log
+StandardError=append:/var/log/superbridge-lora-probe.log
+
+[Install]
+WantedBy=multi-user.target

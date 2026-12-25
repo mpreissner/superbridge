@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""SuperBridge admin web UI: connect to Home Assistant, enumerate its entities,
+and assemble virtual SuperLink devices out of them.
+
+A real SuperLink sensor (entry/motion/leak/smoke/etc.) reports several
+properties at once - primary state, battery, signal, sometimes tamper or
+temperature. Those properties don't have to come from the same HA device, so
+the mapping model here is: a *virtual SuperLink device* with named role slots,
+each slot filled by picking one HA entity. Entities that cannot fill any role
+of any SuperLink type (e.g. backup-manager sensors, sun almanac sensors,
+voltage/energy sensors) are excluded from consideration entirely, not just
+filtered by domain.
+
+Workflow is device-first: the user names a virtual device (e.g. "Front
+Door") and picks its SuperLink type, then for each role slot the candidate
+HA entities are ranked by how well their entity_id/friendly_name match the
+device name ("front", "door" -> binary_sensor.front_door_contact ranks over
+binary_sensor.garage_door_contact). "Desired entity not shown here" expands
+to the full role-matching list, unranked.
+
+Pure stdlib http.server + requests (for the HA REST calls) - no other deps.
+
+Config/state files (all in /opt/superbridge/, same convention as
+ws_client.py's state.json):
+  ha_config.json  -> {"base_url": "...", "token": "..."}
+  entity_map.json -> {"devices": [{"id","name","superlink_type","published": bool,
+                                   "roles": {role: entity_id|"__synthetic__"|null}}]}
+
+"published" gates whether ws_client.py advertises a device to Protect - lets a
+device be built and tested as a draft before it goes live.
+"""
+import json
+import os
+import re
+import html
+import uuid
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import requests
+
+HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
+ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
+PORT = 8099
+
+# Sentinel role value meaning "no HA entity backs this slot - synthesize a
+# plausible value instead" (only offered for roles with "synthesizable": True,
+# e.g. signal strength, so Protect always sees a complete-looking device).
+SYNTHETIC = "__synthetic__"
+
+# Each SuperLink device type's role slots. "match" lists (ha_domain, device_classes)
+# pairs an HA entity must satisfy to fill that role; device_classes=None means any
+# device_class in that domain qualifies (e.g. a media_player for chime/siren).
+SUPERLINK_TEMPLATES = {
+    "door_window": {
+        "label": "Entry Sensor (door/window)",
+        "roles": {
+            "primary": {"label": "Contact state", "required": True,
+                        "match": [("binary_sensor", {"door", "window", "garage_door", "opening"})]},
+            "tamper": {"label": "Tamper", "required": False,
+                       "match": [("binary_sensor", {"tamper"})]},
+            "battery": {"label": "Battery", "required": False,
+                        "match": [("sensor", {"battery"})]},
+            "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
+                       "match": [("sensor", {"signal_strength"})]},
+        },
+    },
+    "motion": {
+        "label": "Motion Sensor",
+        "roles": {
+            "primary": {"label": "Motion detected", "required": True,
+                        "match": [("binary_sensor", {"motion"})]},
+            "illuminance": {"label": "Ambient light", "required": False,
+                            "match": [("sensor", {"illuminance"})]},
+            "battery": {"label": "Battery", "required": False,
+                        "match": [("sensor", {"battery"})]},
+            "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
+                       "match": [("sensor", {"signal_strength"})]},
+        },
+    },
+    "water_leak": {
+        "label": "Water Leak Sensor",
+        "roles": {
+            "primary": {"label": "Leak detected", "required": True,
+                        "match": [("binary_sensor", {"moisture"})]},
+            "temperature": {"label": "Temperature", "required": False,
+                            "match": [("sensor", {"temperature"})]},
+            "battery": {"label": "Battery", "required": False,
+                        "match": [("sensor", {"battery"})]},
+            "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
+                       "match": [("sensor", {"signal_strength"})]},
+        },
+    },
+    "smoke_co": {
+        "label": "Smoke/CO Sensor",
+        "roles": {
+            "primary": {"label": "Smoke/CO detected", "required": True,
+                        "match": [("binary_sensor", {"smoke", "gas", "carbon_monoxide"})]},
+            "temperature": {"label": "Temperature", "required": False,
+                            "match": [("sensor", {"temperature"})]},
+            "battery": {"label": "Battery", "required": False,
+                        "match": [("sensor", {"battery"})]},
+            "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
+                       "match": [("sensor", {"signal_strength"})]},
+        },
+    },
+    "glass_break": {
+        "label": "Glass Break Sensor",
+        "roles": {
+            "primary": {"label": "Vibration/glass break detected", "required": True,
+                        "match": [("binary_sensor", {"vibration", "sound"})]},
+            "battery": {"label": "Battery", "required": False,
+                        "match": [("sensor", {"battery"})]},
+            "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
+                       "match": [("sensor", {"signal_strength"})]},
+        },
+    },
+    "chime": {
+        "label": "Chime (via smart speaker)",
+        "roles": {
+            "primary": {"label": "Playback device", "required": True,
+                        "match": [("media_player", None)]},
+        },
+    },
+    "siren": {
+        "label": "Siren (via smart speaker)",
+        "roles": {
+            "primary": {"label": "Playback device", "required": True,
+                        "match": [("media_player", None)]},
+        },
+    },
+}
+
+
+def _load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def _save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def load_ha_config():
+    return _load_json(HA_CONFIG_FILE, {"base_url": "", "token": ""})
+
+
+def save_ha_config(cfg):
+    _save_json(HA_CONFIG_FILE, cfg)
+
+
+def load_devices():
+    return _load_json(ENTITY_MAP_FILE, {"devices": []})["devices"]
+
+
+def save_devices(devices):
+    _save_json(ENTITY_MAP_FILE, {"devices": devices})
+
+
+def fetch_ha_states(cfg):
+    base_url = cfg["base_url"].rstrip("/")
+    resp = requests.get(
+        f"{base_url}/api/states",
+        headers={"Authorization": f"Bearer {cfg['token']}", "Content-Type": "application/json"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def check_ha_connection(cfg):
+    base_url = cfg["base_url"].rstrip("/")
+    resp = requests.get(
+        f"{base_url}/api/",
+        headers={"Authorization": f"Bearer {cfg['token']}"},
+        timeout=10,
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def role_match(entity_id, attrs, role_matchers):
+    domain = entity_id.split(".", 1)[0]
+    device_class = attrs.get("device_class")
+    for want_domain, want_classes in role_matchers:
+        if domain == want_domain and (want_classes is None or device_class in want_classes):
+            return True
+    return False
+
+
+def matching_roles(entity_id, attrs):
+    """Every (superlink_type, role_key) this entity could fill, across all
+    templates. Empty means the entity cannot represent any part of any
+    SuperLink device."""
+    out = []
+    for st, tmpl in SUPERLINK_TEMPLATES.items():
+        for role_key, role in tmpl["roles"].items():
+            if role_match(entity_id, attrs, role["match"]):
+                out.append((st, role_key))
+    return out
+
+
+def role_candidates(states, superlink_type, role_key):
+    role = SUPERLINK_TEMPLATES[superlink_type]["roles"][role_key]
+    return [s for s in states if role_match(s["entity_id"], s.get("attributes", {}), role["match"])]
+
+
+def tokenize(text):
+    return set(t for t in re.split(r"[^a-z0-9]+", text.lower()) if t)
+
+
+def rank_candidates(pool, name):
+    """Rank a role's candidate pool by relevance to a device name. Returns
+    (ordered_list, filtered) - filtered is True when the order reflects a
+    real name match, False when it fell back to the full pool (no name
+    given, or nothing in the pool matched any name token)."""
+    tokens = tokenize(name)
+    if not tokens:
+        return sorted(pool, key=lambda s: s["entity_id"]), False
+    scored = []
+    for s in pool:
+        attrs = s.get("attributes", {})
+        haystack = tokenize(f"{s['entity_id']} {attrs.get('friendly_name', '')}")
+        score = len(tokens & haystack)
+        if score:
+            scored.append((score, s))
+    if not scored:
+        return sorted(pool, key=lambda s: s["entity_id"]), False
+    scored.sort(key=lambda x: (-x[0], x[1]["entity_id"]))
+    return [s for _, s in scored], True
+
+
+def build_in_use(devices):
+    in_use = {}
+    for d in devices:
+        for role_key, entity_id in d["roles"].items():
+            if entity_id and entity_id != SYNTHETIC:
+                in_use.setdefault(entity_id, []).append(f"{d['name']} / {role_key}")
+    return in_use
+
+
+def candidate_json(states, superlink_type, role_key, name, show_all, devices):
+    role = SUPERLINK_TEMPLATES[superlink_type]["roles"][role_key]
+    pool = role_candidates(states, superlink_type, role_key)
+    in_use = build_in_use(devices)
+    if show_all:
+        ordered, filtered = sorted(pool, key=lambda s: s["entity_id"]), False
+    else:
+        ordered, filtered = rank_candidates(pool, name)
+        ordered = ordered[:25]
+    out = []
+    if role.get("synthesizable"):
+        out.append({
+            "entity_id": SYNTHETIC,
+            "friendly_name": "Synthetic - no HA entity, always report a strong/healthy value",
+            "state": "n/a",
+            "in_use": [],
+        })
+    for s in ordered:
+        eid = s["entity_id"]
+        attrs = s.get("attributes", {})
+        out.append({
+            "entity_id": eid,
+            "friendly_name": attrs.get("friendly_name", eid),
+            "state": s.get("state", ""),
+            "in_use": in_use.get(eid, []),
+        })
+    return {"candidates": out, "filtered": filtered, "total_available": len(pool)}
+
+
+def roles_from_form(superlink_type, form):
+    """Build a complete roles dict from role_<key> form fields. A role left
+    blank gets None, unless it's synthesizable (e.g. signal strength), in
+    which case it defaults to SYNTHETIC so Protect never sees a missing
+    value for something it expects every SuperLink sensor to report."""
+    roles = {}
+    for role_key, role in SUPERLINK_TEMPLATES[superlink_type]["roles"].items():
+        val = form.get(f"role_{role_key}", "").strip()
+        if not val and role.get("synthesizable"):
+            val = SYNTHETIC
+        roles[role_key] = val or None
+    return roles
+
+
+PAGE_HEAD = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>SuperBridge Admin</title>
+<style>
+:root{
+  --bg:#f5f6f8; --surface:#fff; --border:#e2e4e9; --border-soft:#edeef1;
+  --text:#1a1d23; --text-soft:#5b6472; --text-faint:#9aa1ad;
+  --accent:#2563eb; --accent-dark:#1d4ed8; --accent-soft:#eef2ff;
+  --danger:#c0362c; --danger-dark:#a32e25;
+  --ok:#0f7a42; --warn-bg:#fff3cd; --warn-text:#7a5b00;
+  --radius:10px;
+}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;max-width:1180px;margin:0 auto;padding:1.5rem 1.5rem 4rem;color:var(--text);background:var(--bg);line-height:1.45}
+h1{font-size:1.5rem;font-weight:650;margin:0 0 .3rem;letter-spacing:-.01em}
+h2{font-size:1.05rem;font-weight:650;margin:2rem 0 .8rem;color:var(--text)}
+h3{font-weight:600}
+p{color:var(--text-soft)}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+
+nav{display:flex;gap:.25rem;margin:0 0 1.75rem;border-bottom:1px solid var(--border);padding-bottom:0}
+nav a{margin-right:0;padding:.55rem 1rem;color:var(--text-soft);font-size:.9rem;font-weight:550;border-bottom:2px solid transparent;border-radius:6px 6px 0 0}
+nav a:hover{text-decoration:none;color:var(--text);background:var(--border-soft)}
+nav a.active{color:var(--accent);border-bottom-color:var(--accent)}
+
+.table-wrap{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);overflow:auto;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+table{border-collapse:collapse;width:100%;font-size:.85rem;min-width:600px}
+th,td{text-align:left;padding:.65rem .9rem;vertical-align:top}
+th{background:var(--border-soft);color:var(--text-soft);font-weight:600;font-size:.76rem;text-transform:uppercase;letter-spacing:.03em;position:sticky;top:0}
+tbody tr{border-top:1px solid var(--border-soft)}
+tbody tr:hover{background:#fafbfc}
+td code,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.82em;color:#374151}
+
+input[type=text],input[type=password]{width:100%;padding:.5rem .65rem;box-sizing:border-box;border:1px solid var(--border);border-radius:6px;font-size:.9rem;background:var(--surface);color:var(--text)}
+input[type=text]:focus,input[type=password]:focus,select:focus{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+select{padding:.4rem .5rem;max-width:320px;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:.85rem;color:var(--text)}
+
+.btn{background:var(--accent);color:#fff;border:none;padding:.5rem 1rem;border-radius:6px;cursor:pointer;font-size:.85rem;font-weight:550}
+.btn:hover{background:var(--accent-dark)}
+.btn.danger{background:var(--danger)} .btn.danger:hover{background:var(--danger-dark)}
+.btn.small{padding:.3rem .7rem;font-size:.78rem}
+
+.ok{color:var(--ok)} .err{color:var(--danger)}
+
+.pill{display:inline-block;padding:.15rem .55rem;border-radius:99px;font-size:.72rem;font-weight:600;background:var(--accent-soft);color:#3730a3;margin:0 .25rem .25rem 0;vertical-align:middle}
+.pill.published{background:#dcfce7;color:#166534}
+.pill.draft{background:var(--warn-bg);color:var(--warn-text)}
+.empty-slot{color:var(--text-faint);font-style:italic}
+
+.device-card{border:1px solid var(--border);border-radius:var(--radius);padding:1.1rem 1.3rem;margin-bottom:1.1rem;background:var(--surface);box-shadow:0 1px 2px rgba(16,24,40,.04)}
+.device-card h3{margin:0 0 .6rem;display:flex;align-items:center;flex-wrap:wrap;gap:.3rem}
+.role-row{display:flex;align-items:flex-start;gap:.6rem;margin:.45rem 0;font-size:.85rem;padding:.3rem 0;border-top:1px solid var(--border-soft)}
+.role-row:first-of-type{border-top:none}
+.role-label{width:150px;color:var(--text-soft);flex-shrink:0;padding-top:.35rem;font-weight:550}
+.role-body{flex:1;min-width:0}
+
+.counts{color:var(--text-faint);font-size:.85rem}
+.hint{color:var(--text-faint);font-size:.78rem;margin-top:.25rem;display:block}
+
+dialog{border:none;border-radius:12px;padding:1.4rem 1.6rem;width:540px;max-width:92vw;box-shadow:0 20px 60px rgba(16,24,40,.3)}
+dialog::backdrop{background:rgba(16,24,40,.45)}
+dialog menu{display:flex;justify-content:flex-end;gap:.5rem;margin-top:1.2rem;padding:0}
+dialog p{margin:.7rem 0 .3rem;font-size:.85rem;color:var(--text-soft)}
+
+label.inline{display:flex;align-items:center;gap:.4rem;font-size:.78rem;color:var(--text-soft);margin-top:.3rem}
+
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:1.2rem 1.4rem;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+</style></head><body>
+"""
+PAGE_FOOT = "</body></html>"
+
+# Shared client-side logic for ranked-candidate role pickers. Used by both
+# the "create device" dialog (name typed live) and each existing device
+# card's "assign" widget (name already fixed to the device's own name).
+CANDIDATE_JS = r"""
+<script>
+function optionHtml(c, currentValue){
+  var used = c.in_use && c.in_use.length ? " [in use: " + c.in_use.join(", ") + "]" : "";
+  var sel = (c.entity_id === currentValue) ? " selected" : "";
+  var label = c.friendly_name + " (" + c.entity_id + ") = " + c.state + used;
+  return '<option value="' + c.entity_id.replace(/"/g,'&quot;') + '"' + sel + '>' + label.replace(/</g,'&lt;') + '</option>';
+}
+
+function fetchCandidates(type, role, name, all, cb){
+  var url = "/api/candidates?type=" + encodeURIComponent(type) + "&role=" + encodeURIComponent(role)
+          + "&name=" + encodeURIComponent(name) + "&all=" + (all ? "1" : "0");
+  fetch(url).then(function(r){ return r.json(); }).then(cb);
+}
+
+function populateSelect(selectEl, data, currentValue){
+  var opts = '<option value="">(none)</option>' + data.candidates.map(function(c){ return optionHtml(c, currentValue); }).join("");
+  selectEl.innerHTML = opts;
+  if (currentValue) selectEl.value = currentValue;
+  if (currentValue && selectEl.value !== currentValue) {
+    var extra = document.createElement('option');
+    extra.value = currentValue;
+    extra.textContent = currentValue + ' (current - not in top matches)';
+    extra.selected = true;
+    selectEl.insertBefore(extra, selectEl.firstChild.nextSibling);
+  }
+}
+</script>
+"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, body, status=200, content_type="text/html; charset=utf-8"):
+        body = body.encode("utf-8") if isinstance(body, str) else body
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, obj, status=200):
+        self._send(json.dumps(obj), status=status, content_type="application/json")
+
+    def _read_form(self):
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length).decode("utf-8")
+        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+
+    def redirect(self, location):
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        query = urllib.parse.parse_qs(parsed.query)
+        if parsed.path == "/":
+            self.page_settings()
+        elif parsed.path == "/entities":
+            self.page_entities(query)
+        elif parsed.path == "/devices":
+            self.page_devices()
+        elif parsed.path == "/api/roles":
+            self.api_roles(query)
+        elif parsed.path == "/api/candidates":
+            self.api_candidates(query)
+        else:
+            self._send("Not found", 404)
+
+    def do_POST(self):
+        parsed = urllib.parse.urlparse(self.path)
+        form = self._read_form()
+        if parsed.path == "/ha/config":
+            save_ha_config({"base_url": form.get("base_url", "").strip(), "token": form.get("token", "").strip()})
+            self.redirect("/")
+        elif parsed.path == "/devices/create_full":
+            self.api_create_full(form)
+        elif parsed.path == "/devices/update_full":
+            self.api_update_full(form)
+        elif parsed.path == "/devices/delete":
+            devices = [d for d in load_devices() if d["id"] != form.get("device_id")]
+            save_devices(devices)
+            self.redirect("/devices")
+        elif parsed.path == "/devices/rename":
+            devices = load_devices()
+            for d in devices:
+                if d["id"] == form.get("device_id"):
+                    d["name"] = form.get("name", d["name"]).strip() or d["name"]
+            save_devices(devices)
+            self.redirect("/devices")
+        else:
+            self._send("Not found", 404)
+
+    # --- JSON API ---
+
+    def api_roles(self, query):
+        st = query.get("type", [""])[0]
+        tmpl = SUPERLINK_TEMPLATES.get(st)
+        if not tmpl:
+            self._send_json({"roles": [], "label": ""})
+            return
+        roles = [{"key": k, "label": r["label"], "required": r["required"]} for k, r in tmpl["roles"].items()]
+        self._send_json({"roles": roles, "label": tmpl["label"]})
+
+    def api_candidates(self, query):
+        st = query.get("type", [""])[0]
+        role_key = query.get("role", [""])[0]
+        name = query.get("name", [""])[0]
+        show_all = query.get("all", ["0"])[0] == "1"
+        if st not in SUPERLINK_TEMPLATES or role_key not in SUPERLINK_TEMPLATES[st]["roles"]:
+            self._send_json({"candidates": [], "filtered": False, "total_available": 0})
+            return
+        cfg = load_ha_config()
+        try:
+            states = fetch_ha_states(cfg)
+        except Exception as e:
+            self._send_json({"candidates": [], "filtered": False, "total_available": 0, "error": str(e)})
+            return
+        devices = load_devices()
+        self._send_json(candidate_json(states, st, role_key, name, show_all, devices))
+
+    def api_create_full(self, form):
+        st = form.get("superlink_type", "")
+        if st not in SUPERLINK_TEMPLATES:
+            self._send_json({"ok": False, "error": "unknown type"}, status=400)
+            return
+        devices = load_devices()
+        devices.append({
+            "id": uuid.uuid4().hex[:8],
+            "name": form.get("name", "").strip() or SUPERLINK_TEMPLATES[st]["label"],
+            "superlink_type": st,
+            "roles": roles_from_form(st, form),
+            "published": form.get("published") == "1",
+        })
+        save_devices(devices)
+        self._send_json({"ok": True})
+
+    def api_update_full(self, form):
+        device_id = form.get("device_id", "")
+        devices = load_devices()
+        target = next((d for d in devices if d["id"] == device_id), None)
+        if not target:
+            self._send_json({"ok": False, "error": "unknown device"}, status=404)
+            return
+        target["roles"] = roles_from_form(target["superlink_type"], form)
+        target["published"] = form.get("published") == "1"
+        save_devices(devices)
+        self._send_json({"ok": True})
+
+    # --- pages ---
+
+    def page_settings(self):
+        cfg = load_ha_config()
+        status_html = ""
+        if cfg.get("base_url") and cfg.get("token"):
+            try:
+                info = check_ha_connection(cfg)
+                status_html = f'<p class="ok">Connected: {html.escape(str(info.get("message", "ok")))}</p>'
+            except Exception as e:
+                status_html = f'<p class="err">Connection failed: {html.escape(str(e))}</p>'
+        body = PAGE_HEAD + f"""
+<nav><a href="/" class="active">Settings</a><a href="/devices">Devices</a><a href="/entities">All entities</a></nav>
+<h1>SuperBridge &rarr; Home Assistant</h1>
+<h2>Connection</h2>
+{status_html}
+<form method="post" action="/ha/config">
+  <p>Home Assistant base URL<br>
+  <input type="text" name="base_url" value="{html.escape(cfg.get('base_url',''))}" placeholder="http://homeassistant.local:8123"></p>
+  <p>Long-lived access token<br>
+  <input type="password" name="token" value="{html.escape(cfg.get('token',''))}"></p>
+  <button class="btn" type="submit">Save &amp; Test</button>
+</form>
+<p><a href="/devices">&rarr; Create SuperLink devices</a> once connected.</p>
+""" + PAGE_FOOT
+        self._send(body)
+
+    def page_entities(self, query):
+        cfg = load_ha_config()
+        if not cfg.get("base_url") or not cfg.get("token"):
+            self.redirect("/")
+            return
+        domain_filter = query.get("domain", [""])[0]
+        try:
+            states = fetch_ha_states(cfg)
+        except Exception as e:
+            self._send(PAGE_HEAD + '<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/entities" class="active">All entities</a></nav>' + f'<p class="err">Could not fetch entities: {html.escape(str(e))}</p>' + PAGE_FOOT)
+            return
+
+        devices = load_devices()
+        in_use = build_in_use(devices)
+
+        total_seen = 0
+        rows = []
+        for s in states:
+            entity_id = s["entity_id"]
+            domain = entity_id.split(".", 1)[0]
+            attrs = s.get("attributes", {})
+            roles = matching_roles(entity_id, attrs)
+            if not roles:
+                continue
+            total_seen += 1
+            if domain_filter and domain != domain_filter:
+                continue
+
+            friendly = attrs.get("friendly_name", entity_id)
+            device_class = attrs.get("device_class", "")
+            role_labels = ", ".join(f"{SUPERLINK_TEMPLATES[st]['label']} / {SUPERLINK_TEMPLATES[st]['roles'][rk]['label']}" for st, rk in roles)
+            used_note = ""
+            if entity_id in in_use:
+                used_note = f'<div class="counts">in use: {html.escape(", ".join(in_use[entity_id]))}</div>'
+
+            rows.append(f"""
+<tr>
+  <td><code>{html.escape(entity_id)}</code></td>
+  <td>{html.escape(friendly)}</td>
+  <td><code>{html.escape(s.get('state',''))}</code></td>
+  <td>{html.escape(device_class)}</td>
+  <td>{html.escape(role_labels)}{used_note}</td>
+</tr>""")
+
+        domain_opts = ['<option value="">All mappable domains</option>']
+        for d in ("binary_sensor", "sensor", "media_player"):
+            sel = "selected" if d == domain_filter else ""
+            domain_opts.append(f'<option value="{d}" {sel}>{d}</option>')
+
+        body = PAGE_HEAD + f"""
+<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/entities" class="active">All entities</a></nav>
+<h1>All SuperLink-mappable entities</h1>
+<p class="counts">{total_seen} of {len(states)} entities can fill some SuperLink role; the rest (almanac, backup, voltage/energy
+sensors, etc.) are hidden. This is a reference list - go to <a href="/devices">Devices</a> to actually assign entities to a
+device; each device's own "Desired entity not shown here" search covers this same list, filtered to its type/role.</p>
+<form method="get" action="/entities">
+  <select name="domain" onchange="this.form.submit()">{''.join(domain_opts)}</select>
+</form>
+<div class="table-wrap">
+<table>
+<tr><th>Entity ID</th><th>Name</th><th>State</th><th>Device class</th><th>Could fill</th></tr>
+{''.join(rows)}
+</table>
+</div>
+""" + PAGE_FOOT
+        self._send(body)
+
+    def page_devices(self):
+        devices = load_devices()
+        type_opts = "".join(f'<option value="{code}">{html.escape(t["label"])}</option>' for code, t in SUPERLINK_TEMPLATES.items())
+        cards = []
+        for d in devices:
+            tmpl = SUPERLINK_TEMPLATES[d["superlink_type"]]
+            role_rows = []
+            for role_key, role in tmpl["roles"].items():
+                entity_id = d["roles"].get(role_key)
+                req = " *" if role["required"] else ""
+                widget_id = f"{d['id']}__{role_key}"
+                note = ""
+                if entity_id == SYNTHETIC:
+                    note = ' <span class="pill draft">synthetic</span>'
+                role_rows.append(f"""<div class="role-row">
+  <div class="role-label">{html.escape(role["label"])}{req}</div>
+  <div class="role-body">
+    <select id="sel-{widget_id}" data-role="{role_key}" data-device="{d['id']}" data-current="{html.escape(entity_id or '')}" data-type="{d['superlink_type']}"></select>{note}
+    <label class="inline"><input type="checkbox" id="wide-{widget_id}" onchange="reloadCardRole('{widget_id}','{d["id"]}','{role_key}','{d["superlink_type"]}')"> Desired entity not shown here - search all entities</label>
+    <div class="hint" id="hint-{widget_id}"></div>
+  </div>
+</div>""")
+            published = d.get("published", False)
+            status_pill = '<span class="pill published">Published</span>' if published else '<span class="pill draft">Draft</span>'
+            cards.append(f"""
+<div class="device-card" id="card-{d['id']}" data-name="{html.escape(d['name'])}">
+  <h3>{html.escape(d['name'])} <span class="pill">{html.escape(tmpl['label'])}</span> {status_pill}</h3>
+  <form method="post" action="/devices/rename" style="margin-bottom:.5rem">
+    <input type="hidden" name="device_id" value="{d['id']}">
+    <input type="text" name="name" value="{html.escape(d['name'])}" style="width:220px;display:inline-block">
+    <button class="btn small" type="submit">Rename</button>
+  </form>
+  {''.join(role_rows)}
+  <label class="inline" style="margin-top:.6rem;font-size:.85rem">
+    <input type="checkbox" id="pub-{d['id']}" {"checked" if published else ""}> Publish to Protect (advertise this device from ws_client.py)
+  </label>
+  <div style="margin-top:.5rem">
+    <button class="btn" type="button" onclick="saveDevice('{d['id']}')">Save changes</button>
+    <span class="hint" id="savemsg-{d['id']}"></span>
+  </div>
+  <form method="post" action="/devices/delete" style="margin-top:.5rem" onsubmit="return confirm('Delete this device?')">
+    <input type="hidden" name="device_id" value="{d['id']}">
+    <button class="btn danger small" type="submit">Delete device</button>
+  </form>
+</div>""")
+
+        script = CANDIDATE_JS + """
+<script>
+function reloadCardRole(widgetId, deviceId, role, type){
+  var name = document.getElementById('card-' + deviceId).dataset.name;
+  var all = document.getElementById('wide-' + widgetId).checked;
+  var sel = document.getElementById('sel-' + widgetId);
+  var current = sel.value || sel.dataset.current || null;
+  fetchCandidates(type, role, name, all, function(data){
+    populateSelect(sel, data, current);
+    var hint = document.getElementById('hint-' + widgetId);
+    if (!data.filtered && !all) {
+      hint.textContent = data.total_available + ' candidate(s) for this role (no name match - showing all).';
+    } else if (data.filtered) {
+      hint.textContent = 'Ranked by match to "' + name + '". ' + data.total_available + ' total candidate(s) for this role.';
+    } else {
+      hint.textContent = data.total_available + ' candidate(s) for this role.';
+    }
+  });
+}
+function saveDevice(deviceId){
+  var card = document.getElementById('card-' + deviceId);
+  var selects = card.querySelectorAll('select[id^="sel-' + deviceId + '__"]');
+  var params = {device_id: deviceId, published: document.getElementById('pub-' + deviceId).checked ? '1' : '0'};
+  selects.forEach(function(sel){ params['role_' + sel.dataset.role] = sel.value; });
+  var msg = document.getElementById('savemsg-' + deviceId);
+  msg.textContent = 'Saving...';
+  fetch('/devices/update_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
+    .then(function(){ location.reload(); });
+}
+
+var createRoles = []; // [{key,label,required}]
+function openCreateDialog(){
+  document.getElementById('cd-name').value = '';
+  document.getElementById('cd-type').value = '';
+  document.getElementById('cd-roles').innerHTML = '';
+  document.getElementById('cd-published').checked = false;
+  document.getElementById('create-dialog').showModal();
+}
+function onTypeChange(){
+  var type = document.getElementById('cd-type').value;
+  var container = document.getElementById('cd-roles');
+  if (!type){ container.innerHTML = ''; createRoles = []; return; }
+  fetch('/api/roles?type=' + encodeURIComponent(type)).then(function(r){ return r.json(); }).then(function(data){
+    createRoles = data.roles;
+    container.innerHTML = data.roles.map(function(r){
+      var req = r.required ? ' *' : '';
+      return '<div class="role-row">'
+        + '<div class="role-label">' + r.label + req + '</div>'
+        + '<div class="role-body">'
+        + '<select id="cd-role-' + r.key + '"></select>'
+        + '<label class="inline"><input type="checkbox" id="cd-wide-' + r.key + '" onchange="reloadCreateCandidates(\\'' + r.key + '\\')"> Desired entity not shown here - search all entities</label>'
+        + '<div class="hint" id="cd-hint-' + r.key + '"></div>'
+        + '</div></div>';
+    }).join('');
+    createRoles.forEach(function(r){ reloadCreateCandidates(r.key); });
+  });
+}
+function onNameInput(){
+  createRoles.forEach(function(r){ reloadCreateCandidates(r.key); });
+}
+function reloadCreateCandidates(roleKey){
+  var type = document.getElementById('cd-type').value;
+  var name = document.getElementById('cd-name').value;
+  var all = document.getElementById('cd-wide-' + roleKey).checked;
+  var sel = document.getElementById('cd-role-' + roleKey);
+  var current = sel.value;
+  fetchCandidates(type, roleKey, name, all, function(data){
+    populateSelect(sel, data, current);
+    var hint = document.getElementById('cd-hint-' + roleKey);
+    if (!data.filtered && !all) {
+      hint.textContent = data.total_available + ' candidate(s) for this role (no name match yet - showing all).';
+    } else if (data.filtered) {
+      hint.textContent = 'Ranked by match to "' + name + '". ' + data.total_available + ' total candidate(s) for this role.';
+    } else {
+      hint.textContent = data.total_available + ' candidate(s) for this role.';
+    }
+  });
+}
+function submitCreateDevice(){
+  var type = document.getElementById('cd-type').value;
+  if (!type){ alert('Choose a SuperLink type first.'); return; }
+  var params = {name: document.getElementById('cd-name').value, superlink_type: type,
+                 published: document.getElementById('cd-published').checked ? '1' : '0'};
+  createRoles.forEach(function(r){ params['role_' + r.key] = document.getElementById('cd-role-' + r.key).value; });
+  fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
+    .then(function(){ document.getElementById('create-dialog').close(); location.reload(); });
+}
+var nameDebounce;
+document.addEventListener('DOMContentLoaded', function(){
+  var cdName = document.getElementById('cd-name');
+  if (cdName) cdName.addEventListener('input', function(){
+    clearTimeout(nameDebounce);
+    nameDebounce = setTimeout(onNameInput, 300);
+  });
+  document.querySelectorAll('select[id^="sel-"]').forEach(function(sel){
+    var widgetId = sel.id.slice(4);
+    var deviceId = sel.dataset.device, role = sel.dataset.role, type = sel.dataset.type;
+    var current = sel.dataset.current || null;
+    var name = document.getElementById('card-' + deviceId).dataset.name;
+    fetchCandidates(type, role, name, false, function(data){
+      populateSelect(sel, data, current);
+    });
+  });
+});
+</script>"""
+
+        body = PAGE_HEAD + f"""
+<nav><a href="/">Settings</a><a href="/devices" class="active">Devices</a><a href="/entities">All entities</a></nav>
+<h1>Virtual SuperLink devices</h1>
+<p>Create a device, name it, and pick its type - candidate HA entities for each role slot are ranked by how well
+they match the device's name. If the right entity isn't ranked near the top, check "Desired entity not shown here"
+to search the full list of entities that could fill that role.</p>
+<button class="btn" type="button" onclick="openCreateDialog()">+ New Device</button>
+
+<dialog id="create-dialog">
+  <h3 style="margin-top:0">Create SuperLink Device</h3>
+  <p>Name<br><input type="text" id="cd-name" placeholder="e.g. Front Door"></p>
+  <p>Type<br>
+    <select id="cd-type" onchange="onTypeChange()" style="width:100%">
+      <option value="">Select a SuperLink type...</option>
+      {type_opts}
+    </select>
+  </p>
+  <div id="cd-roles"></div>
+  <label class="inline" style="margin-top:.6rem"><input type="checkbox" id="cd-published"> Publish to Protect immediately (leave unchecked to save as a draft)</label>
+  <menu>
+    <button class="btn danger" type="button" onclick="document.getElementById('create-dialog').close()">Cancel</button>
+    <button class="btn" type="button" onclick="submitCreateDevice()">Create</button>
+  </menu>
+</dialog>
+
+<h2>{len(devices)} device(s)</h2>
+{''.join(cards) if cards else '<p class="counts">No virtual devices yet - click "+ New Device" above.</p>'}
+{script}
+""" + PAGE_FOOT
+        self._send(body)
+
+
+def main():
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print(f"SuperBridge admin UI listening on :{PORT}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

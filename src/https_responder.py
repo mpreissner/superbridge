@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+import http.server, ssl, json, sys, datetime
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 443
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def _log(self, method):
+        body = b""
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        if length:
+            body = self.rfile.read(length)
+        ts = datetime.datetime.utcnow().isoformat()
+        print(f"\n=== {ts} {method} {self.path} ===", flush=True)
+        for k, v in self.headers.items():
+            print(f"  {k}: {v}", flush=True)
+        if body:
+            print(f"  BODY: {body[:2000]!r}", flush=True)
+
+    def do_GET(self):
+        self._log("GET")
+        resp = {
+            "mac": "0200005342aa",
+            "host": "192.168.1.20",
+            "type": "UP-SuperLink-US",
+            "name": "USL Gateway",
+            "model": "USL-GW",
+            "firmwareVersion": "1.10.0",
+            "deviceId": "6b2d43c302306803e40fa722",
+            "isAdopted": False,
+            "isAdopting": False,
+            "systemId": "0xae90",
+        }
+        body = json.dumps(resp).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        self._log("POST")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    def log_message(self, fmt, *args):
+        pass
+
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+
+httpd = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
+httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+print(f"listening on :{PORT}", flush=True)
+httpd.serve_forever()

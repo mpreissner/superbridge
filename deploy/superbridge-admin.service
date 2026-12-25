@@ -1,0 +1,16 @@
+[Unit]
+Description=SuperBridge admin web UI (HA entity enumeration/mapping)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/admin_server.py
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+StandardOutput=append:/opt/superbridge/admin_server.log
+StandardError=append:/opt/superbridge/admin_server.log
+
+[Install]
+WantedBy=multi-user.target
