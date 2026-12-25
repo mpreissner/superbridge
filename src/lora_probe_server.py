@@ -88,6 +88,10 @@ import json
 import datetime
 import threading
 import uuid
+import queue
+import select
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from OpenSSL import SSL, crypto
 from nacl.public import PrivateKey
@@ -363,7 +367,11 @@ def _default_property_value(mac, prop_id):
         return struct.pack(">I", up)
     if prop_id == PROP_BATTERY:
         # charge %, voltage mV u16BE, flags (bit0 low, bit1 plugged, bit2 charging)
-        return struct.pack(">BHB", 100, 3000, 0)
+        pct = max(0, min(100, int(entry.get("battery", 100))))
+        low = entry.get("battery_low")
+        if low is None:
+            low = pct < BATTERY_LOW_PCT
+        return struct.pack(">BHB", pct, 3000, 1 if low else 0)
     if prop_id == PROP_REPORT_INTERVAL:
         return struct.pack(">H", 300)
     if prop_id == PROP_ENTRY_DETECTED:
@@ -373,8 +381,11 @@ def _default_property_value(mac, prop_id):
     if prop_id == PROP_FIRMWARE_VERSION:
         return struct.pack(">HHHI", *sensor_fw_version(mac))
     if prop_id == PROP_TAMPER_DETECTED:
-        return bytes([0])
+        return bytes([1 if entry.get("tamper") else 0])
     return None
+
+
+BATTERY_LOW_PCT = 15  # below this we set the BATTERY low flag unless battery_low is given
 
 
 def decode_properties(payload: bytes):
@@ -880,6 +891,95 @@ TEST_DISCOVERY_DEVICE = {
 }
 
 
+# --- unsolicited reports -------------------------------------------------
+# pyOpenSSL Connections are not safe for concurrent send/recv from different
+# threads, so other threads never write to a link: they queue frames, and the
+# link's own handler thread sends them between reads.
+_links = []  # [{"peer", "queue", "handshake"}], most recent last
+_links_lock = threading.Lock()
+
+# Properties pushed when sensor state changes. Protect applies a
+# PROPERTY_REPORT from any messageReceived; tag 0 skips its request lookup
+# (service.js: ue = se && responsePromises.get(se)), so it is handled as an
+# unsolicited report. UPTIME is included so it only ever moves forward.
+STATE_REPORT_PROPS = [PROP_UPTIME, PROP_BATTERY, PROP_ENTRY_DETECTED, PROP_TAMPER_DETECTED]
+
+
+def _colon_mac(mac):
+    m = _norm_mac(mac)
+    return ":".join(m[i:i + 2] for i in range(0, 12, 2))
+
+
+def push_property_report(mac, prop_ids=STATE_REPORT_PROPS):
+    """Queue an unsolicited PROPERTY_REPORT for mac on the newest
+    authorised link. Returns the peer it was queued on, or None."""
+    props = [(pid, 0, _default_property_value(mac, pid)) for pid in prop_ids]
+    report = encode_property_report(0, props)
+    frame = build_event_frame("messageReceived", {
+        "mac": _colon_mac(mac),
+        "data": report.hex(),
+        "signal": {"rssi": -60, "snr": 10},
+    })
+    with _links_lock:
+        live = [l for l in _links if l["handshake"].shared_secret is not None]
+        link = live[-1] if live else None
+    if link is None:
+        log(f"  push {_norm_mac(mac)}: no authorised link, report dropped")
+        return None
+    link["queue"].put(frame)
+    log(f"  push {_norm_mac(mac)} -> {link['peer']}: PROPERTY_REPORT tag=0 {report.hex()}")
+    return link["peer"]
+
+
+CONTROL_HOST, CONTROL_PORT = "127.0.0.1", 8572
+CONTROL_FIELDS = {"entry_open": bool, "tamper": bool, "battery": int, "battery_low": bool}
+
+
+class _ControlHandler(BaseHTTPRequestHandler):
+    """Localhost-only: POST /sensors/<MAC> {"entry_open":..,"tamper":..,
+    "battery":..,"battery_low":..} updates sensor state and pushes a report.
+    GET /sensors returns lora_sensors.json."""
+
+    def _reply(self, code, body):
+        data = json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path.rstrip("/") == "/sensors":
+            return self._reply(200, _load_sensors())
+        self._reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        parts = self.path.strip("/").split("/")
+        if len(parts) != 2 or parts[0] != "sensors":
+            return self._reply(404, {"error": "not found"})
+        mac = _norm_mac(parts[1])
+        if mac not in _load_sensors():
+            return self._reply(404, {"error": f"unknown sensor {mac}"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            fields = {k: CONTROL_FIELDS[k](v) for k, v in body.items() if k in CONTROL_FIELDS}
+        except (ValueError, TypeError) as e:
+            return self._reply(400, {"error": str(e)})
+        if fields:
+            set_sensor_state(mac, **fields)
+        peer = push_property_report(mac)
+        self._reply(200 if peer else 503, {"mac": mac, "set": fields, "pushed_to": peer})
+
+    def log_message(self, fmt, *args):
+        log(f"  control: {fmt % args}")
+
+
+def start_control_server():
+    srv = ThreadingHTTPServer((CONTROL_HOST, CONTROL_PORT), _ControlHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    log(f"control endpoint on http://{CONTROL_HOST}:{CONTROL_PORT}/sensors/<MAC>")
+
+
 def _retry_ssl_io(fn):
     """pyOpenSSL raises SSL.WantReadError/WantWriteError when the
     underlying blocking socket's single read/write didn't fully satisfy
@@ -925,11 +1025,30 @@ def handle(conn, addr):
         except Exception as e:
             log(f"  [{peer}] get_peer_certificate() raised: {e!r}")
 
-        tls.settimeout(120)  # Protect keeps the link alive with WS pings
+        IDLE_TIMEOUT = 120  # Protect keeps the link alive with WS pings
+        tls.settimeout(IDLE_TIMEOUT)
         total = b""
         upgraded = False
         ws_buf = b""
+        last_rx = time.monotonic()
         while True:
+            # Send queued unsolicited frames from this thread (see _links).
+            while upgraded:
+                try:
+                    frame = link["queue"].get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    _retry_ssl_io(lambda: tls.sendall(frame))
+                except Exception as e:
+                    log(f"  [{peer}] failed to send queued frame: {e!r}")
+            if tls.pending() == 0:
+                ready, _, _ = select.select([conn], [], [], 1.0)
+                if not ready:
+                    if time.monotonic() - last_rx > IDLE_TIMEOUT:
+                        log(f"  [{peer}] idle timeout, {len(total)} bytes received total")
+                        break
+                    continue
             try:
                 chunk = _retry_ssl_io(lambda: tls.recv(4096))
             except socket.timeout:
@@ -945,6 +1064,7 @@ def handle(conn, addr):
                 log(f"  [{peer}] peer closed, {len(total)} bytes received total")
                 break
             total += chunk
+            last_rx = time.monotonic()
 
             if not upgraded:
                 log(f"  [{peer}] recv {len(chunk)} bytes (pre-upgrade): {chunk!r}")
@@ -964,6 +1084,9 @@ def handle(conn, addr):
                     log(f"  [{peer}] failed to send handshake response: {e!r}")
                     break
                 upgraded = True
+                link = {"peer": peer, "queue": queue.Queue(), "handshake": handshake}
+                with _links_lock:
+                    _links.append(link)
                 ws_buf = remainder
                 on_binary = lambda p: dispatch_rpc(p, peer, tls, handshake, nvr_client_cert_der)
 
@@ -979,6 +1102,8 @@ def handle(conn, addr):
                 ws_buf += chunk
                 ws_buf = decode_ws_frames(ws_buf, peer, on_binary=on_binary, on_ping=on_ping)
     finally:
+        with _links_lock:
+            _links[:] = [l for l in _links if l["peer"] != peer]
         try:
             tls.close()
         except Exception:
@@ -990,6 +1115,7 @@ def main():
     global _PROBE_START
     import time
     _PROBE_START = time.monotonic()
+    start_control_server()
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))
