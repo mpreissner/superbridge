@@ -154,7 +154,7 @@ def read_device_state(cfg, device):
     binary = {44692: (("primary", "entry_open"), ("tamper", "tamper")),
               44707: (("primary", "motion"), ("tamper", "tamper")),
               # Raw HA state; lora_gateway latches the off -> on edge.
-              44712: (("primary", "glass_break"), ("tamper", "tamper")),
+              44712: (("primary", "glass_break"), ("motion", "motion"), ("tamper", "tamper")),
               44690: (("primary", "leak"), ("leak_ext", "leak_ext")),
               44694: (("tamper", "tamper"), ("fault", "smoke_fault"),
                       ("co_fault", "co_fault"), ("clean", "smoke_clean"),

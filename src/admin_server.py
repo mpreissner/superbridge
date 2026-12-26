@@ -162,6 +162,9 @@ SUPERLINK_TEMPLATES = {
             # binary sensor that isn't diagnostic or hidden).
             "primary": {"label": "Glass break detected", "required": True,
                         "match": [("binary_sensor", None)], "pick": "glass"},
+            # The real unit has a PIR too; Protect raises its motion events.
+            "motion": {"label": "Motion detected", "required": False,
+                       "match": [("binary_sensor", {"motion"})]},
             "tamper": {"label": "Tamper", "required": False,
                        "match": [("binary_sensor", {"tamper"})]},
             "battery": {"label": "Battery", "required": False,

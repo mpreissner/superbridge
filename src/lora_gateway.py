@@ -329,13 +329,16 @@ SENSOR_PROFILES = {
             "props": {**dict.fromkeys(_COMMON, 1), **dict.fromkeys(SIREN_PROPS, 1)},
             "report": []},
     # Glass break: latched alarm (glassBreakTriggeredAt) cleared from
-    # Protect with GLASS_BREAK_CLEAR. LED, mic level, device test and the
-    # audio-capture support transfer are left out: nothing to map them to.
+    # Protect with GLASS_BREAK_CLEAR, plus a PIR like the real unit (Protect
+    # lists both GlassBreak models in motionSensors). LED, mic level, device
+    # test and the audio-capture support transfer are left out: nothing to
+    # map them to.
     44712: {"name": "USL-GlassBreak-US", "product": "usl-glassbreak",
             "props": {**dict.fromkeys(_COMMON, 1), PROP_GLASS_BREAK_DETECTED: 1,
                       PROP_GLASS_BREAK_CLEAR: 1, PROP_GLASS_BREAK_CONFIG: 1,
+                      PROP_MOTION_DETECTED: 1, PROP_MOTION_CONFIG: 1,
                       PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1},
-            "report": [PROP_GLASS_BREAK_DETECTED, PROP_TAMPER_DETECTED]},
+            "report": [PROP_GLASS_BREAK_DETECTED, PROP_MOTION_DETECTED, PROP_TAMPER_DETECTED]},
 }
 SIREN_SYSID = 44698
 GLASS_BREAK_SYSID = 44712

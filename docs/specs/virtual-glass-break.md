@@ -31,11 +31,13 @@ can be saved, but it never reaches Protect. This spec closes that gap.
 - **Lists:**
   - `glassBreakSensors` = [US, EU]. Arm profiles get a GLASS_BREAK detection
     with its own `glassBreakSettings`.
-  - Both models are also in `motionSensors`. That list only gates arm-profile
-    detection options. The device advertises no MOTION_* properties, so nothing
-    motion-related is sent.
+  - Both models are also in `motionSensors`, because the real unit has a PIR
+    as well. The virtual device advertises MOTION_DETECTED/MOTION_CONFIG
+    (23/24, same layouts as USL-Motion) and has an optional "motion" role.
 - **Defaults (applyDeviceDefaults):** a device with GLASS_BREAK_CONFIG and no
-  MOTION_CONFIG gets `scheduleMode = WHEN_ARMED`. updateInterval is 300.
+  MOTION_CONFIG gets `scheduleMode = WHEN_ARMED`. updateInterval is 300. Now
+  that MOTION_CONFIG is advertised, the default may follow the motion path
+  instead; check what Protect picks on adoption.
 - **Arming:** `loraBridge.device.glassBreak.setArmed` runs on arm, disarm and
   arm-profile changes. It sends `GLASS_BREAK_CONFIG {enabled, sensitivity}` to
   every sensor that advertises 35, so a WHEN_ARMED sensor is **disabled while
@@ -61,8 +63,8 @@ can be saved, but it never reaches Protect. This spec closes that gap.
 | 34 | GLASS_BREAK_CLEAR | 1 | bit0 clear, bit1 requestSupport (Protect encodes this; the device receives it) |
 | 35 | GLASS_BREAK_CONFIG | 2 | byte0 bit0 enabled, byte1 sensitivity u8 |
 
-The device also advertises 20/21 TAMPER_DETECTED/CONFIG, the same as entry and
-motion. It does **not** advertise the following:
+The device also advertises 23/24 MOTION_DETECTED/CONFIG and 20/21
+TAMPER_DETECTED/CONFIG, the same as the motion sensor. It does **not** advertise the following:
 - 32 LED_FEEDBACK_CONFIG. There is no LED to drive, and leaving it out keeps
   the settings page clean.
 - SUPPORT_START/SUPPORT_DATA. Leaving these out skips the audio capture and
@@ -78,8 +80,8 @@ motion. It does **not** advertise the following:
   - PROPERTY_SIZES gets 33:1, 34:1, 35:2.
 - **New profile:**
   - 44712 `USL-GlassBreak-US` / `usl-glassbreak`.
-  - props: `_COMMON` + 33, 34, 35, 20, 21.
-  - report: [33, 20].
+  - props: `_COMMON` + 33, 34, 35, 23, 24, 20, 21.
+  - report: [33, 23, 20].
 - `CONFIG_OF[33] = 35`:
   - A disabled sensor reports detected=0. Disarming with WHEN_ARMED therefore
     silences it, as on real hardware.
@@ -130,7 +132,8 @@ The current template pre-dates this spec. Replace it with:
 
 | role | label | required | matches |
 |------|-------|----------|---------|
-| primary | Glass break detected | yes | binary_sensor with device_class `sound`, `vibration`, `safety` or `tamper`, or an entity id/name containing "glass" |
+| primary | Glass break detected | yes | any binary_sensor whose entity id or name contains "glass" or "glassbreak" ("search all" lists every non-diagnostic, non-hidden binary_sensor) |
+| motion | Motion detected | no | binary_sensor `motion` |
 | tamper | Tamper | no | binary_sensor `tamper` |
 | battery | Battery | no | sensor `battery` |
 | signal | Signal strength | no, synthesizable | sensor `signal_strength` |
