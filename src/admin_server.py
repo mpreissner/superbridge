@@ -181,16 +181,17 @@ SUPERLINK_TEMPLATES = {
             # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
             # (ring-mqtt, Konnected, deCONZ). Never an alarm panel: triggering
             # one can dispatch monitoring.
-            # skip_categories: leave out entities HA files as config or
-            # diagnostic (camera "Siren detection" toggles and the like).
-            # rank: False lists the whole pool instead of ranking it by the
+            # pick: which entities are listed (see pick_entity): sirens and
+            # lights by kind, never config/diagnostic or hidden entities,
+            # and never infrastructure a strobe would power-cycle. rank:
+            # False lists the whole picked pool instead of ranking it by the
             # device's name, which says nothing about which siren or light.
             "siren": {"label": "HA siren (siren or switch)", "required": False, "multi": True,
-                      "skip_categories": True, "rank": False,
+                      "pick": "siren", "rank": False,
                       "match": [("siren", None), ("switch", None)],
                       "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
             "light": {"label": "Strobe light (light, light switch or outlet)", "required": False, "multi": True,
-                      "test": "strobe", "color": True, "skip_categories": True, "rank": False,
+                      "test": "strobe", "color": True, "pick": "strobe", "rank": False,
                       "prefer": ("light", {"strobe", "flood", "floodlight"}),
                       "match": [("light", None), ("switch", None)]},
         },
@@ -333,35 +334,72 @@ def build_in_use(devices):
     return in_use
 
 
-# HA's entity categories change only when integrations add entities, so the
-# lookup is cached. If HA's websocket fails, roles are shown unfiltered and
+# Picking sirens and strobe lights. The switch domain holds everything from
+# appliance settings to breakers, so a switch is listed only when its name
+# says siren (or light/plug), and some are never listed: switching a PDU
+# outlet or a breaker every 3 s takes down whatever it powers, and a panic
+# switch dispatches help.
+SIREN_WORDS = {"siren", "sirens", "horn", "buzzer", "klaxon", "bell"}
+STROBE_WORDS = {"light", "lights", "lamp", "lamps", "strobe", "flood", "floodlight",
+                "bulb", "sconce", "lantern", "beacon", "plug", "socket", "outlet", "outlets"}
+NEVER_WORDS = {"panic", "breaker", "pdu", "ups", "usb", "poe"}
+NEVER_PLATFORMS = {"unifi", "unifiprotect", "span_panel", "span_ebus"}
+INDICATOR_WORDS = {"indicator", "ledbar"}  # switch status LEDs, not lamps
+
+
+def pick_entity(pick, state, reg, wide=False):
+    """Whether an entity belongs in a picked role. reg is its registry
+    entry (category, platform, hidden), or {} when unknown. wide is the
+    "search all entities" view: only the never-rules apply."""
+    if reg.get("category") or reg.get("hidden"):
+        return False
+    eid = state["entity_id"]
+    domain = eid.split(".", 1)[0]
+    words = tokenize(f"{eid} {state.get('attributes', {}).get('friendly_name', '')}")
+    if words & NEVER_WORDS or (domain == "switch" and reg.get("platform") in NEVER_PLATFORMS):
+        return False
+    if wide:
+        return True
+    if pick == "siren":
+        return domain == "siren" or bool(words & SIREN_WORDS)
+    if pick == "strobe":
+        if domain == "light":
+            return not words & INDICATOR_WORDS
+        return bool(words & STROBE_WORDS)
+    return True
+
+
+# HA's entity registry changes only when integrations add entities, so the
+# lookup is cached. If HA's websocket fails, the name rules still apply and
 # the lookup is retried sooner.
-CATEGORY_TTL_SECONDS = 300
-CATEGORY_RETRY_SECONDS = 60
-_categories = {"at": 0.0, "ttl": 0, "map": {}}
-_categories_lock = threading.Lock()
+REGISTRY_TTL_SECONDS = 300
+REGISTRY_RETRY_SECONDS = 60
+_registry = {"at": 0.0, "ttl": 0, "map": {}}
+_registry_lock = threading.Lock()
 
 
-def entity_categories(cfg):
+def entity_registry(cfg):
     now = time.time()
-    with _categories_lock:
-        if now - _categories["at"] < _categories["ttl"]:
-            return _categories["map"]
+    with _registry_lock:
+        if now - _registry["at"] < _registry["ttl"]:
+            return _registry["map"]
         try:
             import ha_registry  # deferred: only the candidate API needs it
-            _categories.update(map=ha_registry.entity_categories(cfg), ttl=CATEGORY_TTL_SECONDS)
+            _registry.update(map=ha_registry.entity_display(cfg), ttl=REGISTRY_TTL_SECONDS)
         except Exception as e:  # noqa: BLE001
-            print(f"entity categories unavailable: {e!r}", flush=True)
-            _categories.update(ttl=CATEGORY_RETRY_SECONDS)
-        _categories["at"] = now
-        return _categories["map"]
+            print(f"entity registry unavailable: {e!r}", flush=True)
+            _registry.update(ttl=REGISTRY_RETRY_SECONDS)
+        _registry["at"] = now
+        return _registry["map"]
 
 
-def candidate_json(states, superlink_type, role_key, name, show_all, devices, categories=None):
+def candidate_json(states, superlink_type, role_key, name, show_all, devices, registry=None):
     role = SUPERLINK_TEMPLATES[superlink_type]["roles"][role_key]
     pool = role_candidates(states, superlink_type, role_key)
-    if role.get("skip_categories") and categories:
-        pool = [s for s in pool if s["entity_id"] not in categories]
+    if role.get("pick"):
+        registry = registry or {}
+        pool = [s for s in pool
+                if pick_entity(role["pick"], s, registry.get(s["entity_id"], {}), show_all)]
     in_use = build_in_use(devices)
     if show_all or role.get("rank") is False:
         ordered, filtered = sorted(pool, key=lambda s: s["entity_id"]), False
@@ -389,7 +427,8 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices, ca
             "color": supports_color(s),
         })
     return {"candidates": out, "filtered": filtered, "total_available": len(pool),
-            "unranked": role.get("rank") is False}
+            "unranked": role.get("rank") is False,
+            "complete": bool(show_all or role.get("rank") is False)}
 
 
 def current_volume(state):
@@ -747,8 +786,9 @@ function fillRole(el, data, current){
   if (f && f.value.trim()) applyFilter(el, roleValue(el));
 }
 // The filter line searches every candidate for the role, not just the ranked
-// top matches: the first word typed loads them all, then rows are hidden that
-// don't hold every typed word. Ticked entities always stay listed.
+// top matches: the first word typed loads them all (a list the server marks
+// complete is already all of them), then rows are hidden that don't hold
+// every typed word. Ticked entities always stay listed.
 var filterTimers = {};
 function filterRoleSoon(id){
   clearTimeout(filterTimers[id]);
@@ -766,6 +806,7 @@ function applyFilter(el, current){
     var nm = el.querySelector('.opts .nomatch'); if (nm) nm.hidden = !!el.querySelector('.opts label.opt:not(.none)');
     return;
   }
+  if (!el._all && el._data && el._data.complete) el._all = el._data;
   if (!el._all){
     if (!el._fetching){
       el._fetching = true;
@@ -937,9 +978,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"candidates": [], "filtered": False, "total_available": 0, "error": str(e)})
             return
         devices = load_devices()
-        categories = (entity_categories(cfg)
-                      if SUPERLINK_TEMPLATES[st]["roles"][role_key].get("skip_categories") else None)
-        self._send_json(candidate_json(states, st, role_key, name, show_all, devices, categories))
+        registry = (entity_registry(cfg)
+                    if SUPERLINK_TEMPLATES[st]["roles"][role_key].get("pick") else None)
+        self._send_json(candidate_json(states, st, role_key, name, show_all, devices, registry))
 
     def api_create_full(self, form):
         st = form.get("superlink_type", "")
@@ -1461,7 +1502,7 @@ by the image md5 from the firmware catalogue, then the chime reconnects reportin
   document.addEventListener('click', function(e){{ if (d.open && !d.contains(e.target)) d.open = false; }});
   var f = d.querySelector('.menu-filter');
   var filt = function(){{
-    var words = f.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    var words = f.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);
     d.querySelectorAll('label.opt').forEach(function(l){{
       var hay = l.textContent.toLowerCase();
       l.hidden = !(l.querySelector('input').checked || words.every(function(w){{ return hay.indexOf(w) >= 0; }}));

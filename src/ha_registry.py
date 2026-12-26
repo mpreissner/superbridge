@@ -143,11 +143,10 @@ def _connect(cfg):
     return ws
 
 
-def entity_categories(cfg):
-    """{entity_id: "config" | "diagnostic"} for every entity HA files under
-    an entity category (settings toggles, diagnostics), from the compact
-    registry listing HA's own frontend uses. Entities with no category are
-    left out."""
+def entity_display(cfg):
+    """{entity_id: {"category": "config" | "diagnostic" | None, "platform":
+    integration, "hidden": bool}} for every registered entity, from the
+    compact registry listing HA's own frontend uses."""
     ws = _connect(cfg)
     try:
         ws.send({"id": 1, "type": "config/entity_registry/list_for_display"})
@@ -157,8 +156,10 @@ def entity_categories(cfg):
     if not r.get("success"):
         raise RuntimeError(f"entity_registry/list_for_display failed: {r.get('error')}")
     names = {str(k): v for k, v in (r["result"].get("entity_categories") or {}).items()}
-    return {e["ei"]: names.get(str(e["ec"]), "config")
-            for e in r["result"].get("entities", []) if e.get("ec") is not None}
+    return {e["ei"]: {"category": None if e.get("ec") is None else names.get(str(e["ec"]), "config"),
+                      "platform": e.get("pl", ""),
+                      "hidden": bool(e.get("hb"))}
+            for e in r["result"].get("entities", []) if e.get("ei")}
 
 
 def disable_once(log):

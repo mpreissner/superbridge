@@ -159,23 +159,36 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   has the same filter line. The All
   entities page has a client-side text filter with a row count, and its
   domain list now comes from the templates.
-- **Siren and strobe lists (0.4.7):** these two roles set
-  `skip_categories` and `rank: False`.
-  - `skip_categories` drops entities whose registry entity_category is
-    config or diagnostic. Examples are UniFi Protect's per-camera "Siren
-    detection" switches and status LEDs.
-  - The categories come from `config/entity_registry/list_for_display`
-    (`ha_registry.entity_categories`, which is compact and fast). The admin
-    server caches them for 300 s.
-  - On failure the last good map is kept, or the list is left unfiltered if
-    there is none, and the lookup is retried after 60 s.
-  - `rank: False` lists the role's whole filtered pool instead of name
-    matches against the device name. This avoids a device named "Siren"
-    showing only `*siren*` entities in the strobe list.
-  - The strobe role prefers the light domain (strobe and flood names first),
-    then switches/outlets, alphabetically.
-  - The JSON carries `unranked: true` so the UI hides the "showing ranked
-    matches" hint.
+- **Siren and strobe lists (0.4.8):** these two roles set `pick` and
+  `rank: False`.
+  - **pick** (`pick_entity`) lists entities by kind:
+    - Siren: `siren.*`, plus switches with siren, horn, buzzer, klaxon or
+      bell in the id or name.
+    - Strobe: `light.*` except switch indicator LEDs (indicator, ledbar),
+      plus switches named as a light, lamp, strobe, flood, bulb, sconce,
+      lantern, beacon, plug, socket or outlet.
+  - **Never listed, in any view:**
+    - config/diagnostic or hidden entities;
+    - anything with panic, breaker, pdu, ups, usb or poe in the id or name;
+    - switches from the unifi, unifiprotect, span_panel or span_ebus
+      integrations.
+    - Strobing a PDU outlet or breaker power-cycles what it feeds, and a
+      panic switch dispatches help.
+  - **"Search all entities"** lists the whole pool minus the never-rules.
+  - **Registry data:** category, platform and hidden come from
+    `config/entity_registry/list_for_display` (`ha_registry.entity_display`),
+    cached for 300 s.
+    - On failure the last good map is kept. With none, only the name rules
+      apply.
+    - The lookup is retried after 60 s.
+  - **rank: False** lists the whole picked pool rather than matches against
+    the device name. Siren-domain entities come first for the siren role,
+    and light-domain entities, then strobe or flood names, for the strobe
+    role.
+  - **JSON flags:**
+    - `unranked: true` hides the "no name match" hint.
+    - `complete: true` lets the filter line search the list already loaded
+      rather than fetching the whole pool.
 - At least one of primary and siren is required (`require_any`).
 - Roles gain a `multi` flag. A multi role renders as the same checkbox
   dropdown the chime page uses, and saving joins the checked entities with
