@@ -75,9 +75,11 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 - **HA siren role:** `siren.turn_on` on start and `siren.turn_off` on stop.
   It is sent without a duration because not every integration supports one.
   SuperBridge turns it off at the deadline itself.
-- **Light role (light / switch):** turned on while LIGHT_CONTROL is enabled
-  and turned off when it ends. A light that was already on before the alarm
-  is left on.
+- **Light role (light / switch):** any `light.*` or `switch.*` entity, which
+  covers light switches and outlets. It flashes while LIGHT_CONTROL is
+  enabled, toggling on/off every 3 s (`FLASH_SECONDS`), starting with the
+  opposite of its current state. When the control ends, it goes back to
+  how it was before the alarm (on or off).
 - **Generated audio only.** No Ubiquiti audio ships or is copied. The tone is
   synthesized from the RTTTL text Protect sends over the wire.
 
@@ -86,7 +88,8 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 - The `siren` template in `SUPERLINK_TEMPLATES` becomes:
   - `primary` **Speakers**: media_player, multi-select, stored comma-joined.
   - `siren` **HA siren**: the siren domain, optional.
-  - `light` **Strobe light**: light or switch, optional.
+  - `light` **Strobe light (light, light switch or outlet)**: light or
+    switch domain, optional.
 - At least one of primary and siren is required (`require_any`).
 - Roles gain a `multi` flag. A multi role renders as the same checkbox
   dropdown the chime page uses, and saving joins the checked entities with

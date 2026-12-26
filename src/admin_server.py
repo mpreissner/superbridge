@@ -174,7 +174,7 @@ SUPERLINK_TEMPLATES = {
                         "match": [("media_player", None)]},
             "siren": {"label": "HA siren", "required": False,
                       "match": [("siren", None)]},
-            "light": {"label": "Strobe light", "required": False,
+            "light": {"label": "Strobe light (light, light switch or outlet)", "required": False,
                       "match": [("light", None), ("switch", None)]},
         },
     },

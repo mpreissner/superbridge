@@ -46,6 +46,7 @@ SAMPLE_RATE = 22050
 CLIP_MAX_SECONDS = 30
 MIN_CLIP_SECONDS = 1
 TICK_SECONDS = 0.5
+FLASH_SECONDS = 3  # strobe: on/off this often while the light control runs
 MAX_AUDIO_FILES = 20
 # Our own fallback when Protect sent no usable melody: a slow hi-lo.
 FALLBACK_RTTTL = ":d=4,o=6,b=100:a,e,a,e"
@@ -248,6 +249,7 @@ class _Siren:
         self.volume, self.rtttl = 100, None
         self.sounding = self.lit = False
         self.restore, self.light_was_on = {}, False
+        self.light_on, self.next_flash = False, 0.0
         self.clip_secs, self.played_at, self.seen_playing = 0, 0.0, False
 
     def set_roles(self, roles):
@@ -281,6 +283,8 @@ class _Siren:
                     self._end_sound()
                 if want_light and not self.lit:
                     self._begin_light()
+                elif want_light and self.light_entity and time.time() >= self.next_flash:
+                    self._flash()
                 if not want_light and self.lit:
                     self._end_light()
                 time.sleep(TICK_SECONDS)
@@ -334,23 +338,34 @@ class _Siren:
         if self.siren_entity:
             _call("siren", "turn_off", {"entity_id": self.siren_entity}, "siren.turn_off")
 
+    def _switch_light(self, on):
+        domain = self.light_entity.split(".", 1)[0]
+        service = "turn_on" if on else "turn_off"
+        _call(domain, service, {"entity_id": self.light_entity}, f"{domain}.{service}")
+        self.light_on, self.next_flash = on, time.time() + FLASH_SECONDS
+
     def _begin_light(self):
+        # The strobe flashes: on and off every FLASH_SECONDS until the light
+        # control ends, then the light goes back to how it was.
         self.lit = True
         if not self.light_entity:
             return
         self.light_was_on = _state(self.light_entity).get("state") == "on"
-        domain = self.light_entity.split(".", 1)[0]
-        _log(f"  siren {self.mac}: light {self.light_entity} on"
-             + (" (was already on)" if self.light_was_on else ""))
-        _call(domain, "turn_on", {"entity_id": self.light_entity}, f"{domain}.turn_on")
+        _log(f"  siren {self.mac}: flashing {self.light_entity} every {FLASH_SECONDS} s"
+             + (" (was on)" if self.light_was_on else ""))
+        self._switch_light(not self.light_was_on)
+
+    def _flash(self):
+        self._switch_light(not self.light_on)
 
     def _end_light(self):
         self.lit = False
-        if not self.light_entity or self.light_was_on:
+        if not self.light_entity:
             return
-        domain = self.light_entity.split(".", 1)[0]
-        _log(f"  siren {self.mac}: light {self.light_entity} off")
-        _call(domain, "turn_off", {"entity_id": self.light_entity}, f"{domain}.turn_off")
+        _log(f"  siren {self.mac}: light {self.light_entity} back "
+             + ("on" if self.light_was_on else "off"))
+        if self.light_on != self.light_was_on:
+            self._switch_light(self.light_was_on)
 
 
 def _still_present(mac):
