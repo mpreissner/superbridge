@@ -35,6 +35,7 @@ import re
 import html
 import subprocess
 import threading
+import time
 import uuid
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -180,11 +181,17 @@ SUPERLINK_TEMPLATES = {
             # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
             # (ring-mqtt, Konnected, deCONZ). Never an alarm panel: triggering
             # one can dispatch monitoring.
+            # skip_categories: leave out entities HA files as config or
+            # diagnostic (camera "Siren detection" toggles and the like).
+            # rank: False lists the whole pool instead of ranking it by the
+            # device's name, which says nothing about which siren or light.
             "siren": {"label": "HA siren (siren or switch)", "required": False, "multi": True,
+                      "skip_categories": True, "rank": False,
                       "match": [("siren", None), ("switch", None)],
                       "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
             "light": {"label": "Strobe light (light, light switch or outlet)", "required": False, "multi": True,
-                      "test": "strobe", "color": True,
+                      "test": "strobe", "color": True, "skip_categories": True, "rank": False,
+                      "prefer": ("light", {"strobe", "flood", "floodlight"}),
                       "match": [("light", None), ("switch", None)]},
         },
     },
@@ -326,11 +333,37 @@ def build_in_use(devices):
     return in_use
 
 
-def candidate_json(states, superlink_type, role_key, name, show_all, devices):
+# HA's entity categories change only when integrations add entities, so the
+# lookup is cached. If HA's websocket fails, roles are shown unfiltered and
+# the lookup is retried sooner.
+CATEGORY_TTL_SECONDS = 300
+CATEGORY_RETRY_SECONDS = 60
+_categories = {"at": 0.0, "ttl": 0, "map": {}}
+_categories_lock = threading.Lock()
+
+
+def entity_categories(cfg):
+    now = time.time()
+    with _categories_lock:
+        if now - _categories["at"] < _categories["ttl"]:
+            return _categories["map"]
+        try:
+            import ha_registry  # deferred: only the candidate API needs it
+            _categories.update(map=ha_registry.entity_categories(cfg), ttl=CATEGORY_TTL_SECONDS)
+        except Exception as e:  # noqa: BLE001
+            print(f"entity categories unavailable: {e!r}", flush=True)
+            _categories.update(ttl=CATEGORY_RETRY_SECONDS)
+        _categories["at"] = now
+        return _categories["map"]
+
+
+def candidate_json(states, superlink_type, role_key, name, show_all, devices, categories=None):
     role = SUPERLINK_TEMPLATES[superlink_type]["roles"][role_key]
     pool = role_candidates(states, superlink_type, role_key)
+    if role.get("skip_categories") and categories:
+        pool = [s for s in pool if s["entity_id"] not in categories]
     in_use = build_in_use(devices)
-    if show_all:
+    if show_all or role.get("rank") is False:
         ordered, filtered = sorted(pool, key=lambda s: s["entity_id"]), False
         ordered = preferred_first(ordered, role.get("prefer"))
     else:
@@ -355,7 +388,8 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices):
             "volume": current_volume(s),
             "color": supports_color(s),
         })
-    return {"candidates": out, "filtered": filtered, "total_available": len(pool)}
+    return {"candidates": out, "filtered": filtered, "total_available": len(pool),
+            "unranked": role.get("rank") is False}
 
 
 def current_volume(state):
@@ -903,7 +937,9 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"candidates": [], "filtered": False, "total_available": 0, "error": str(e)})
             return
         devices = load_devices()
-        self._send_json(candidate_json(states, st, role_key, name, show_all, devices))
+        categories = (entity_categories(cfg)
+                      if SUPERLINK_TEMPLATES[st]["roles"][role_key].get("skip_categories") else None)
+        self._send_json(candidate_json(states, st, role_key, name, show_all, devices, categories))
 
     def api_create_full(self, form):
         st = form.get("superlink_type", "")
@@ -1119,7 +1155,7 @@ function reloadCardRole(widgetId, deviceId, role, type){
   fetchCandidates(type, role, name, all, function(data){
     fillRole(sel, data, current);
     var hint = document.getElementById('hint-' + widgetId);
-    if (!data.filtered && !all) {
+    if (!data.filtered && !all && !data.unranked) {
       hint.textContent = data.total_available + ' candidate(s) for this role (no name match - showing all).';
     } else if (data.filtered) {
       hint.textContent = 'Ranked by match to "' + name + '". ' + data.total_available + ' total candidate(s) for this role.';
@@ -1188,7 +1224,7 @@ function reloadCreateCandidates(roleKey){
   fetchCandidates(type, roleKey, name, all, function(data){
     fillRole(sel, data, current);
     var hint = document.getElementById('cd-hint-' + roleKey);
-    if (!data.filtered && !all) {
+    if (!data.filtered && !all && !data.unranked) {
       hint.textContent = data.total_available + ' candidate(s) for this role (no name match yet - showing all).';
     } else if (data.filtered) {
       hint.textContent = 'Ranked by match to "' + name + '". ' + data.total_available + ' total candidate(s) for this role.';
