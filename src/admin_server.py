@@ -56,7 +56,10 @@ SUPERLINK_TEMPLATES = {
         "label": "Entry Sensor (door/window)",
         "roles": {
             "primary": {"label": "Contact state", "required": True,
-                        "match": [("binary_sensor", {"door", "window", "garage_door", "opening"})]},
+                        # A garage door opener's cover (e.g. ratgdo) counts;
+                        # other covers (blinds, shades, gates) do not.
+                        "match": [("binary_sensor", {"door", "window", "garage_door", "opening"}),
+                                  ("cover", {"garage"})]},
             "tamper": {"label": "Tamper", "required": False,
                        "match": [("binary_sensor", {"tamper"})]},
             # Protect raises a "button pressed" trigger. A binary_sensor
@@ -89,8 +92,11 @@ SUPERLINK_TEMPLATES = {
     },
     "water_leak": {
         "label": "Environmental Sensor (leak/temperature/humidity/light)",
+        # Any one reading is enough: a freezer thermometer needs no leak
+        # entity. Unmapped readings report placeholders (lora_gateway).
+        "require_any": ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
         "roles": {
-            "primary": {"label": "Leak detected", "required": True,
+            "primary": {"label": "Leak detected", "required": False,
                         "match": [("binary_sensor", {"moisture"})]},
             "leak_ext": {"label": "Leak detected (external probe)", "required": False,
                          "match": [("binary_sensor", {"moisture"})]},
@@ -309,6 +315,27 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices):
     return {"candidates": out, "filtered": filtered, "total_available": len(pool)}
 
 
+def missing_roles(superlink_type, roles):
+    """Why a device of this type can't be published with these roles: a list
+    of messages, empty when it can."""
+    tmpl = SUPERLINK_TEMPLATES[superlink_type]
+    labels = {k: r["label"] for k, r in tmpl["roles"].items()}
+    out = [f"{labels[k]} is required" for k, r in tmpl["roles"].items()
+           if r["required"] and not roles.get(k)]
+    group = tmpl.get("require_any")
+    if group and not any(roles.get(k) for k in group):
+        out.append("Map at least one of: " + ", ".join(labels[k] for k in group))
+    return out
+
+
+def require_any_note(superlink_type):
+    group = SUPERLINK_TEMPLATES[superlink_type].get("require_any")
+    if not group:
+        return ""
+    roles = SUPERLINK_TEMPLATES[superlink_type]["roles"]
+    return "Map at least one of: " + ", ".join(roles[k]["label"] for k in group) + "."
+
+
 def roles_from_form(superlink_type, form):
     """Build a complete roles dict from role_<key> form fields. A role left
     blank gets None, unless it's synthesizable (e.g. signal strength), in
@@ -502,7 +529,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"roles": [], "label": ""})
             return
         roles = [{"key": k, "label": r["label"], "required": r["required"]} for k, r in tmpl["roles"].items()]
-        self._send_json({"roles": roles, "label": tmpl["label"]})
+        self._send_json({"roles": roles, "label": tmpl["label"], "note": require_any_note(st)})
 
     def api_candidates(self, query):
         st = query.get("type", [""])[0]
@@ -526,13 +553,18 @@ class Handler(BaseHTTPRequestHandler):
         if st not in SUPERLINK_TEMPLATES:
             self._send_json({"ok": False, "error": "unknown type"}, status=400)
             return
+        roles, published = roles_from_form(st, form), form.get("published") == "1"
+        problems = missing_roles(st, roles) if published else []
+        if problems:
+            self._send_json({"ok": False, "error": "; ".join(problems)}, status=400)
+            return
         devices = load_devices()
         devices.append({
             "id": uuid.uuid4().hex[:8],
             "name": form.get("name", "").strip() or SUPERLINK_TEMPLATES[st]["label"],
             "superlink_type": st,
-            "roles": roles_from_form(st, form),
-            "published": form.get("published") == "1",
+            "roles": roles,
+            "published": published,
         })
         save_devices(devices)
         self._send_json({"ok": True})
@@ -544,8 +576,13 @@ class Handler(BaseHTTPRequestHandler):
         if not target:
             self._send_json({"ok": False, "error": "unknown device"}, status=404)
             return
-        target["roles"] = roles_from_form(target["superlink_type"], form)
-        target["published"] = form.get("published") == "1"
+        roles, published = roles_from_form(target["superlink_type"], form), form.get("published") == "1"
+        problems = missing_roles(target["superlink_type"], roles) if published else []
+        if problems:
+            self._send_json({"ok": False, "error": "; ".join(problems)}, status=400)
+            return
+        target["roles"] = roles
+        target["published"] = published
         save_devices(devices)
         self._send_json({"ok": True})
 
@@ -621,7 +658,7 @@ class Handler(BaseHTTPRequestHandler):
 </tr>""")
 
         domain_opts = ['<option value="">All mappable domains</option>']
-        for d in ("binary_sensor", "sensor", "media_player"):
+        for d in ("binary_sensor", "sensor", "cover", "media_player"):
             sel = "selected" if d == domain_filter else ""
             domain_opts.append(f'<option value="{d}" {sel}>{d}</option>')
 
@@ -675,6 +712,7 @@ device; each device's own "Desired entity not shown here" search covers this sam
     <input type="text" name="name" value="{html.escape(d['name'])}" style="width:220px;display:inline-block">
     <button class="btn small" type="submit">Rename</button>
   </form>
+  {f'<p class="hint">{html.escape(require_any_note(d["superlink_type"]))}</p>' if require_any_note(d["superlink_type"]) else ''}
   {''.join(role_rows)}
   <label class="inline" style="margin-top:.6rem;font-size:.85rem">
     <input type="checkbox" id="pub-{d['id']}" {"checked" if published else ""}> Publish to Protect (advertise this device from ws_client.py)
@@ -716,7 +754,9 @@ function saveDevice(deviceId){
   var msg = document.getElementById('savemsg-' + deviceId);
   msg.textContent = 'Saving...';
   fetch('/devices/update_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
-    .then(function(){ location.reload(); });
+    .then(function(r){ return r.json(); })
+    .then(function(res){ if (res.ok) location.reload(); else msg.textContent = 'Not saved: ' + res.error; })
+    .catch(function(){ msg.textContent = 'Save failed.'; });
 }
 
 var createRoles = []; // [{key,label,required}]
@@ -733,7 +773,8 @@ function onTypeChange(){
   if (!type){ container.innerHTML = ''; createRoles = []; return; }
   fetch('/api/roles?type=' + encodeURIComponent(type)).then(function(r){ return r.json(); }).then(function(data){
     createRoles = data.roles;
-    container.innerHTML = data.roles.map(function(r){
+    var note = data.note ? '<p class="hint">' + data.note + '</p>' : '';
+    container.innerHTML = note + data.roles.map(function(r){
       var req = r.required ? ' *' : '';
       return '<div class="role-row">'
         + '<div class="role-label">' + r.label + req + '</div>'
@@ -774,7 +815,11 @@ function submitCreateDevice(){
                  published: document.getElementById('cd-published').checked ? '1' : '0'};
   createRoles.forEach(function(r){ params['role_' + r.key] = document.getElementById('cd-role-' + r.key).value; });
   fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
-    .then(function(){ document.getElementById('create-dialog').close(); location.reload(); });
+    .then(function(r){ return r.json(); })
+    .then(function(res){
+      if (res.ok) { document.getElementById('create-dialog').close(); location.reload(); }
+      else alert('Not created: ' + res.error);
+    });
 }
 var nameDebounce;
 document.addEventListener('DOMContentLoaded', function(){

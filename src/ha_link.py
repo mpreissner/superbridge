@@ -100,6 +100,8 @@ DEFINING_ROLES = {
     44690: ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
 }
 UNAVAILABLE = (None, "unavailable", "unknown")
+# Garage door cover state -> contact open. A moving door is not secure.
+COVER_OPEN = {"closed": False, "open": True, "opening": True, "closing": True}
 # Synthetic temperature for a freeze binary_sensor in the temperature role.
 FREEZE_TEMP_C = 1.67      # 35 °F
 NO_FREEZE_TEMP_C = 15.56  # 60 °F
@@ -157,6 +159,9 @@ def read_device_state(cfg, device):
             s, _ = r.fetch(role, e)
             if s in ("on", "off"):
                 fields[field] = s == "on"
+            elif e.startswith("cover.") and s in COVER_OPEN:
+                # Garage door opener: anything but fully closed is open.
+                fields[field] = COVER_OPEN[s]
     if sysid == 44694:
         # Protect keeps separate smoke and CO alarms. With a "co" entity,
         # primary is smoke; alone, primary's device_class picks the alarm.
