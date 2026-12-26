@@ -4,8 +4,11 @@
 Protect adopts it like a real chime: discovery (discovery_responder.py) shows
 an adoptable "UP Chime PoE"; adoption POSTs the token to https://<ip>:8080/api/adopt;
 the chime then dials the console's wss :7442 with subprotocol ucp4 and serves
-Protect's requests. A doorbell ring arrives as a playSpeaker request, which is
-played on the HA media players mapped to the requested track. Firmware
+Protect's requests. Protect pushes its ringtones (the four built-in ones and
+any custom uploads) to the chime's HTTPS API, as it does to a real chime; they
+are stored under ringtones/ and served over plain HTTP for HA media players.
+A doorbell ring or Protect's test tone arrives as a playSpeaker request naming
+a track, which is played on the configured HA media players. Firmware
 updates are simulated: the version Protect installs is named by its md5 and
 persisted, then the chime "reboots" (reconnects reporting the new version).
 
@@ -36,8 +39,13 @@ KEY = f"{BASE}/key.pem"
 STATE_FILE = f"{BASE}/chime_state.json"
 CONFIG_FILE = f"{BASE}/chime.json"
 HA_CONFIG_FILE = f"{BASE}/ha_config.json"
+RINGTONE_DIR = f"{BASE}/ringtones"
+RINGTONE_INDEX = f"{RINGTONE_DIR}/index.json"
 
 API_PORT = 8080
+RINGTONE_PORT = 8098  # plain HTTP: HA media players fetch ringtones from here
+RINGTONE_MIN_TRACK, RINGTONE_MAX_TRACK = 1, 10  # Protect: 1-4 built-in, 5-10 custom
+RINGTONE_MAX_BYTES = 5 * 1024 * 1024
 CONSOLE_IP = sb_config.env("CONSOLE_IP")
 CONSOLE_PORT = int(sb_config.env("CONSOLE_PORT", "7442"))
 GATEWAY_IP = sb_config.env("GATEWAY_IP")
@@ -98,15 +106,88 @@ def current_version():
 
 
 def load_config():
-    return _load_json(CONFIG_FILE, {"enabled": False, "tracks": []})
+    return _load_json(CONFIG_FILE, {"enabled": False, "media_players": []})
 
 
-def track_players(track):
-    """Media players of a track; a legacy single `media_player` string counts as one."""
-    players = track.get("media_players")
+def config_players(cfg):
+    """The speakers every ringtone plays on.
+
+    Older chime.json files kept speakers per track (`tracks[].media_players`,
+    or a single `media_player`); their union is used until the file is saved.
+    """
+    players = cfg.get("media_players")
     if players is None:
-        players = [track["media_player"]] if track.get("media_player") else []
+        players = []
+        for t in cfg.get("tracks", []):
+            tp = t.get("media_players")
+            if tp is None:
+                tp = [t["media_player"]] if t.get("media_player") else []
+            players += [p for p in tp if p not in players]
     return [p for p in players if p]
+
+
+# --- Ringtones (pushed by Protect) ------------------------------------------
+
+_ringtone_lock = threading.Lock()
+
+
+def load_ringtones():
+    """{track_no: {"name", "md5", "size", "received_at"}} for stored ringtones."""
+    raw = _load_json(RINGTONE_INDEX, {})
+    out = {}
+    for k, v in (raw.items() if isinstance(raw, dict) else []):
+        try:
+            n = int(k)
+        except ValueError:
+            continue
+        if isinstance(v, dict) and os.path.exists(ringtone_path(n)):
+            out[n] = v
+    return out
+
+
+def ringtone_path(track_no):
+    return f"{RINGTONE_DIR}/{int(track_no)}.mp3"
+
+
+def ringtone_url(track_no, entry):
+    # The md5 query busts speaker-side caches when Protect replaces a track.
+    return f"http://{GATEWAY_IP}:{RINGTONE_PORT}/ringtones/{int(track_no)}.mp3?v={entry.get('md5', '')[:8]}"
+
+
+def store_ringtone(track_no, filename, data):
+    """Save a ringtone Protect uploaded; its name is the filename minus .mp3,
+    which is how Protect maps a ringtone to a track (speakerTrackList name)."""
+    name = os.path.basename(filename)
+    if name.lower().endswith(".mp3"):
+        name = name[:-4]
+    md5 = hashlib.md5(data).hexdigest()
+    with _ringtone_lock:
+        os.makedirs(RINGTONE_DIR, exist_ok=True)
+        tmp = ringtone_path(track_no) + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, ringtone_path(track_no))
+        index = _load_json(RINGTONE_INDEX, {})
+        index = index if isinstance(index, dict) else {}
+        index[str(int(track_no))] = {
+            "name": name, "md5": md5, "size": len(data),
+            "received_at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")}
+        _save_json(RINGTONE_INDEX, index)
+    log(f"  stored ringtone {track_no} {name!r} ({len(data)} bytes, md5 {md5})")
+
+
+def delete_ringtone(track_no):
+    with _ringtone_lock:
+        index = _load_json(RINGTONE_INDEX, {})
+        index = index if isinstance(index, dict) else {}
+        entry = index.pop(str(int(track_no)), None)
+        if os.path.isdir(RINGTONE_DIR):
+            _save_json(RINGTONE_INDEX, index)
+        try:
+            os.remove(ringtone_path(track_no))
+        except FileNotFoundError:
+            pass
+    log(f"  deleted ringtone {track_no} {(entry or {}).get('name')!r}")
 
 
 def cert_fingerprint():
@@ -181,16 +262,26 @@ def _states(players):
 
 
 def play_track(track_no, volume=None, repeat=1, apply_volume=None):
-    """Play a track on all its media players, `repeat` times, at most RING_MAX_SECONDS."""
+    """Play a ringtone on every configured speaker, `repeat` times, at most RING_MAX_SECONDS."""
     cfg = load_config()
-    track = next((t for t in cfg.get("tracks", []) if int(t.get("track_no", 0)) == int(track_no)), None)
-    if track is None:
-        log(f"  no track {track_no} in chime.json")
+    players = config_players(cfg)
+    if not players:
+        log("  no media players configured in chime.json")
         return False
-    players = track_players(track)
-    if not players or not track.get("media"):
-        log(f"  track {track_no} has no media players or no media")
-        return False
+    ringtones = load_ringtones()
+    try:
+        track_no = int(track_no)
+    except (TypeError, ValueError):
+        track_no = RINGTONE_MIN_TRACK
+    if track_no not in ringtones:
+        fallback = RINGTONE_MIN_TRACK if RINGTONE_MIN_TRACK in ringtones else None
+        log(f"  no ringtone {track_no} from Protect yet"
+            + (f"; playing {fallback}" if fallback else ""))
+        if fallback is None:
+            return False
+        track_no = fallback
+    entry = ringtones[track_no]
+    media = ringtone_url(track_no, entry)
     if apply_volume is None:
         apply_volume = bool(cfg.get("apply_volume"))
     repeat = max(1, min(int(repeat or 1), 10))
@@ -210,9 +301,9 @@ def play_track(track_no, volume=None, repeat=1, apply_volume=None):
     deadline = time.time() + RING_MAX_SECONDS
     try:
         for n in range(repeat):
-            log(f"  play track {track_no} ({n + 1}/{repeat}) on {', '.join(players)}")
+            log(f"  play ringtone {track_no} {entry.get('name')!r} ({n + 1}/{repeat}) on {', '.join(players)}")
             _ha("POST", "/api/services/media_player/play_media",
-                {"entity_id": players, "media_content_id": track["media"],
+                {"entity_id": players, "media_content_id": media,
                  "media_content_type": "music"})
             if n + 1 == repeat and not restore:
                 break
@@ -270,7 +361,9 @@ def info_body():
         "sw_version": current_version(),
         "uptime": int(time.time() - _START),
         "hardwareRevision": HARDWARE_REVISION,
-        "featureFlags": {"hasHttpsClientOTA": True},
+        # supportCustomRingtone: Protect then syncs its ringtones to us over
+        # :8080/api/uploadRingtone, built-in ones included when we lack them.
+        "featureFlags": {"hasHttpsClientOTA": True, "supportCustomRingtone": True},
         "anonymousDeviceId": DEVICE_ID,
         "mac": CHIME_MAC,
         "type": DEVICE_TYPE,
@@ -281,15 +374,10 @@ def info_body():
 
 
 def audio_info_body():
-    speaker = []
-    for t in load_config().get("tracks", []):
-        try:
-            track_no = int(t.get("track_no"))
-        except (TypeError, ValueError):
-            continue
-        name = t.get("name") or f"Track {track_no}"
-        speaker.append({"name": name, "track_no": track_no, "state": "exist",
-                        "md5": hashlib.md5(f"{track_no}:{name}:{t.get('media', '')}".encode()).hexdigest()})
+    """The ringtones we hold. Protect matches md5 + track_no against its own
+    and uploads whatever is missing or different (and deletes stale custom ones)."""
+    speaker = [{"name": e.get("name", f"Track {n}"), "track_no": n, "state": "exist", "md5": e.get("md5", "")}
+               for n, e in sorted(load_ringtones().items())]
     return {"status": "ok", "speaker": speaker}
 
 
@@ -583,6 +671,33 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _status(self, code):
+        self.send_response(code)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _raw(self, limit):
+        try:
+            length = int(self.headers.get("Content-Length", 0) or 0)
+        except ValueError:
+            return None
+        if length < 0 or length > limit:
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _ringtone_target(self, path):
+        """(track_no, filename) from /api/uploadRingtone/<n>[/<filename>]."""
+        parts = path.split("/")
+        try:
+            i = parts.index("uploadRingtone")
+            track_no = int(parts[i + 1])
+        except (ValueError, IndexError):
+            return None, None
+        if not RINGTONE_MIN_TRACK <= track_no <= RINGTONE_MAX_TRACK:
+            return None, None
+        filename = urllib.parse.unquote(parts[i + 2]) if len(parts) > i + 2 else ""
+        return track_no, filename
+
     def _body(self):
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length) if length else b""
@@ -595,9 +710,33 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         log(f"api GET {self.path}")
         self._reply(info_body() if self.path.rstrip("/").endswith("/info") else {})
 
-    def do_POST(self):
-        body = self._body()
+    def do_DELETE(self):
         path = self.path.split("?", 1)[0].rstrip("/")
+        log(f"api DELETE {path}")
+        track_no, _ = self._ringtone_target(path)
+        if track_no is None:
+            self._status(404)
+            return
+        delete_ringtone(track_no)
+        self._reply({})
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if "/uploadRingtone/" in path:
+            track_no, filename = self._ringtone_target(path)
+            log(f"api POST {path}")
+            if track_no is None or not filename:
+                self._status(400)
+                return
+            data = self._raw(RINGTONE_MAX_BYTES)
+            if not data:
+                log(f"  ringtone {track_no} empty or over {RINGTONE_MAX_BYTES} bytes; refused")
+                self._status(413 if data is None else 400)
+                return
+            store_ringtone(track_no, filename, data)
+            self._reply({})
+            return
+        body = self._body()
         keys = sorted(body) if isinstance(body, dict) else []
         log(f"api POST {path} keys={keys}")
         if path.endswith("/adopt") or path.endswith("/readopt"):
@@ -621,6 +760,43 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class RingtoneHandler(http.server.BaseHTTPRequestHandler):
+    """Plain HTTP for HA media players: GET/HEAD /ringtones/<n>.mp3."""
+
+    def _send_file(self, head):
+        path = self.path.split("?", 1)[0]
+        name = path.rsplit("/", 1)[-1]
+        track = name[:-4] if path.startswith("/ringtones/") and name.endswith(".mp3") else ""
+        if not track.isdigit() or int(track) not in load_ringtones():
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with open(ringtone_path(int(track)), "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/mpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._send_file(False)
+
+    def do_HEAD(self):
+        self._send_file(True)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def serve_ringtones():
+    httpd = http.server.ThreadingHTTPServer(("0.0.0.0", RINGTONE_PORT), RingtoneHandler)
+    log(f"ringtones served on http://{GATEWAY_IP}:{RINGTONE_PORT}/ringtones/")
+    httpd.serve_forever()
+
+
 def serve_api():
     httpd = http.server.ThreadingHTTPServer(("0.0.0.0", API_PORT), ApiHandler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -631,8 +807,10 @@ def serve_api():
 
 
 def main():
-    log(f"virtual chime {CHIME_MAC} fw {current_version()} device_id={DEVICE_ID} enabled={bool(load_config().get('enabled'))}")
+    log(f"virtual chime {CHIME_MAC} fw {current_version()} device_id={DEVICE_ID} "
+        f"enabled={bool(load_config().get('enabled'))} ringtones={sorted(load_ringtones())}")
     threading.Thread(target=serve_api, daemon=True).start()
+    threading.Thread(target=serve_ringtones, daemon=True).start()
     client_loop()
 
 

@@ -73,12 +73,12 @@ is the same codec as `lora_gateway.py`. As the client we must mask our frames.
 
 | action | our answer |
 |---|---|
-| getInfo | `{version, uptime, hardwareRevision, featureFlags:{hasHttpsClientOTA:true}, anonymousDeviceId}` |
+| getInfo | `{version, uptime, hardwareRevision, featureFlags:{hasHttpsClientOTA:true, supportCustomRingtone:true}, anonymousDeviceId}` |
 | changeUserPassword | `{username, passwordOld, passwordNew}` → `{}`; nothing stored, body never logged |
 | networkStatus | `{linkSpeedMbps: 1000}` (wired) |
 | updateFirmware / updateSoftware | `{status:"ok"}`, then the simulated update below |
-| getAudioInfo | `{status:"ok", speaker:[{name, track_no, md5, state:"exist"}, ...]}` |
-| syncRingtone | skipped by Protect unless `featureFlags.supportCustomRingtone`, which we never set |
+| getAudioInfo | `{status:"ok", speaker:[{name, track_no, md5, state:"exist"}, ...]}`, one entry per ringtone Protect has pushed |
+| syncRingtone | not a request: Protect's own sync over HTTPS, see Ringtones below |
 | playSpeaker | `{track_no, volume, repeat}` → play on HA, reply `{status:"ok"}` |
 | playBuzzer | `{track_no}` → same as playSpeaker with repeat 1 |
 | anything else | `{}` with errorCode 0, logged |
@@ -87,9 +87,28 @@ is the same codec as `lora_gateway.py`. As the client we must mask our frames.
 chime whose `cameraIds` contains the camera → `chime.playSpeaker(chime,
 ringSetting)`. The camera's ringSetting picks the ringtone (track), the volume
 and the repeat count. The playSpeaker body does not name the camera, so **the
-track number is how we tell doorbells apart.** Pick a different ringtone per
-doorbell in Protect, and SuperBridge maps each track to its own sound and
-speaker.
+ringtone is chosen per doorbell in Protect** and arrives as a track number.
+
+**Track mapping.** playSpeaker takes the ringSetting's ringtoneId, looks up its
+filename (e.g. `Default.mp3`) and sends the track_no of the speakerTrackList
+entry whose `name + ".mp3"` equals it, else track 1. So the names we report must
+be the ringtone filenames minus `.mp3`, which is what storing Protect's own
+uploads gives us. Tracks 1-4 are the built-in ringtones (Default, Traditional,
+Sundrops, Express-Line); 5-10 are custom ones.
+
+**Test tone.** Protect's "Test tone on device" goes through
+`POST /api/chimes/:id/play-speaker` (or `play-buzzer`), which becomes the same
+playSpeaker (or playBuzzer, track 1) request, so it needs nothing extra.
+
+**Ringtone sync (syncRingtone).** Runs on every connect after getAudioInfo, and
+again when a ringtone is added or removed in Protect, only if
+`featureFlags.supportCustomRingtone`:
+- For each Protect ringtone with a trackNo that has no speakerTrackList entry
+  with the same md5 and track_no: `POST https://<chime>:8080/api/uploadRingtone/<trackNo>/<filename>`,
+  `Content-Type: application/octet-stream`, the raw mp3, 120 s timeout. 2xx = done.
+- For each of our tracks above 4 whose name matches no Protect ringtone:
+  `DELETE https://<chime>:8080/api/uploadRingtone/<n>`.
+- Then getAudioInfo again.
 
 ## Design
 
@@ -99,7 +118,16 @@ speaker.
   - `POST /api/adopt`: stores the token in `/opt/superbridge/chime_state.json`
     (`{adopted:false, token}`) and (re)starts the client loop.
   - `POST /api/info`: answers with the getInfo body.
+  - `POST /api/uploadRingtone/<n>/<filename>`: n in 1..10, raw body up to
+    5 MiB, stored as `/opt/superbridge/ringtones/<n>.mp3` (atomic) with
+    `{name, md5, size, received_at}` in `ringtones/index.json`. 400 on a bad
+    track, missing filename or empty body; 413 when too large.
+  - `DELETE /api/uploadRingtone/<n>`: removes the file and index entry.
   - Any other path returns `{}` and is logged.
+- **Plain HTTP on :8098**, `GET`/`HEAD /ringtones/<n>.mp3` (audio/mpeg), only
+  for tracks in the index. HA speakers (Sonos, Cast, ESPHome) fetch from here;
+  many reject the self-signed :8080 cert, and media_source would need the
+  files inside HA.
 - **UCP4 client loop:**
   - Connects to `CONSOLE_IP:7442` over TLS, presenting cert.pem as the client
     cert, with the headers above. x-token is sent only while
@@ -110,10 +138,12 @@ speaker.
   - Dispatches requests through a table, as in the design above.
   - The UCP packet codec is self-contained in chime.py (lora_gateway pulls in
     OpenSSL, nacl and ha_link). WS framing reuses ws_client's helpers.
-- **Ring:** the handler looks up the track in the chime config and calls HA:
-  - One `media_player.play_media` call with `entity_id` set to every speaker
-    mapped to the track, so they all start together, with the track's sound and
-    `media_content_type: music`. A track maps to one or more media players.
+- **Ring:** the handler looks up the track among the stored ringtones (falling
+  back to track 1 if Protect has not pushed it) and calls HA:
+  - One `media_player.play_media` call with `entity_id` set to every configured
+    speaker, so they all start together, with
+    `http://<CT IP>:8098/ringtones/<n>.mp3?v=<md5 prefix>` (the query busts
+    speaker caches when Protect replaces a track) and `media_content_type: music`.
   - Repeat: replay on all of them once every player is idle or paused, up to
     `repeat` times, capped at 30 s in total.
   - Volume: off by default, so the speaker's own volume stands. When
@@ -182,21 +212,18 @@ The existing **Chime** template in admin_server becomes a real feature:
 - Stored in `/opt/superbridge/chime.json`:
   ```json
   {"enabled": true, "apply_volume": false,
-   "tracks": [
-     {"track_no": 1, "name": "Front door", "media_players": ["media_player.kitchen", "media_player.living_room"],
-      "media": "media-source://media_source/local/doorbell.mp3"},
-     {"track_no": 2, "name": "Garage door", "media_players": ["media_player.garage"],
-      "media": "media-source://media_source/local/ding.mp3"}
-   ]}
+   "media_players": ["media_player.kitchen", "media_player.living_room"]}
   ```
-- Track names appear as the ringtone choices in Protect, through getAudioInfo.
-  Protect fetches them on connect, so after you edit the tracks the admin
-  restarts the chime service to make them show.
-- The media field takes anything `play_media` accepts: a media-source URI or an
-  http(s) URL.
-- Each track picks its media players from a multi-select of HA media_player
-  entities. A legacy string `media_player` is read as a one-item list.
-- A **Test** button per track runs the same HA call with repeat 1.
+- Every ringtone plays on the same speakers; which ringtone plays is Protect's
+  choice per doorbell. Files from the earlier per-track schema
+  (`tracks[].media_players` or `media_player`) are read as the union of their
+  speakers until saved.
+- The page has a Speakers multi-select of HA media_player entities and a
+  read-only **Ringtones from Protect** table (track, name, size, received) with
+  a **Test** button per row (same HA call, repeat 1).
+- Saving restarts the chime service only when `enabled` changes.
+- **No Ubiquiti audio ships with SuperBridge.** Protect pushes the built-in
+  ringtones itself, so there is no install-time copy from the NVR.
 - The old `chime` entry in `SUPERLINK_TEMPLATES` is removed, so it can't be
   published as a sensor. The `siren` entry stays as it is (out of scope).
 
@@ -210,10 +237,10 @@ The existing **Chime** template in admin_server becomes a real feature:
 
 - **One chime per IP.** Protect POSTs `/api/adopt` to host:8080, and the body
   carries no MAC, so two chimes on one IP can't be told apart. Per-doorbell
-  routing is done with tracks instead.
-- **Ringtone names.** It is not verified that Protect lists `speakerTrackList`
-  names as ringtone choices when custom ringtones are off. If it shows only
-  defaults, tracks still map by number. Fallback: name the tracks 1..N.
+  routing is done with Protect's per-doorbell ringtone choice instead.
+- **Speakers reach the CT on 8098.** A firewall between HA's speakers and the
+  container blocks playback; the play_media call itself still succeeds.
+- **Before the first sync** no ringtones exist and rings are logged but silent.
 - **Fingerprint pinning.** The fingerprint is pinned on the token connect. If
   cert.pem is regenerated, the chime must be removed and adopted again in
   Protect.
@@ -230,15 +257,19 @@ The existing **Chime** template in admin_server becomes a real feature:
    "Smart PoE Chime". The CT 135 logs show the discovery replies.
 2. Adopt: the log shows `POST /api/adopt` with a token. The UCP4 connect is
    accepted. The chime shows Connected with firmware 1.7.18.
-3. Pair it with a doorbell and pick a track. The Protect chime page's "Test"
-   (play-speaker REST) plays on the HA speaker.
-4. A real doorbell press plays the mapped sound. Repeat is honored. A second
-   doorbell on another track goes to its own speaker.
-5. Restart the services: the chime reconnects through the pinned fingerprint
+3. After connect the log shows `stored ringtone 1 'Default'` through
+   `4 'Express-Line'` (plus any custom ones), and the admin Ringtones table
+   lists them. A restart re-sends nothing (md5s match).
+4. Pick a ringtone for the paired doorbell; "Test tone on device" in Protect
+   logs `play ringtone <n> '<name>'` and plays it on every configured speaker.
+5. Upload a custom ringtone in Protect: it is stored as track 5+; deleting it in
+   Protect removes it. A real doorbell press plays the chosen ringtone; repeat
+   is honored.
+6. Restart the services: the chime reconnects through the pinned fingerprint
    without a token, and no offline period longer than the ping window shows.
-6. Disable the chime in the admin: discovery stops answering for it, and the
+7. Disable the chime in the admin: discovery stops answering for it, and the
    service idles.
-7. Protect offers the 1.7.20 update. Apply it: the chime log shows the download,
+8. Protect offers the 1.7.20 update. Apply it: the chime log shows the download,
    the md5 match and "firmware 1.7.18 -> 1.7.20 (from catalogue)". The chime goes
    offline for about 15 s and comes back on 1.7.20 with no update offered. The
    version survives a service restart.

@@ -842,24 +842,13 @@ to search the full list of entities that could fill that role.</p>
 
     def chime_save(self, form):
         old = load_chime_config()
-        tracks = []
-        for n in range(1, MAX_CHIME_TRACKS + 1):
-            name = form.get(f"name_{n}", "").strip()
-            media = form.get(f"media_{n}", "").strip()
-            players = [p for p in self.form_multi.get(f"players_{n}", []) if p]
-            if not (name or media or players):
-                continue
-            tracks.append({"track_no": n, "name": name or f"Track {n}",
-                           "media_players": players, "media": media})
         cfg = {"enabled": form.get("enabled") == "1",
                "apply_volume": form.get("apply_volume") == "1",
-               "tracks": tracks}
+               "media_players": [p for p in self.form_multi.get("players", []) if p]}
         _save_json(CHIME_CONFIG_FILE, cfg)
-        # Protect reads the track list (getAudioInfo) only on connect, and the
-        # enabled flag gates the connection, so restart the chime when either
-        # changes. Media and speakers are read on every ring.
-        names = lambda c: [(t.get("track_no"), t.get("name")) for t in c.get("tracks", [])]
-        if names(old) != names(cfg) or bool(old.get("enabled")) != cfg["enabled"]:
+        # The enabled flag gates the connection to Protect; speakers and volume
+        # are read on every ring, and Protect owns the ringtone list.
+        if bool(old.get("enabled")) != cfg["enabled"]:
             restart_chime_service()
         self.redirect("/chime?saved=1")
 
@@ -889,33 +878,24 @@ to search the full list of entities that could fill that role.</p>
                              for s in states if s["entity_id"].startswith("media_player."))
         except Exception as e:
             err = f'<p class="err">Could not fetch media players from HA: {html.escape(str(e))}</p>'
-        by_no = {}
-        for t in cfg.get("tracks", []):
-            try:
-                by_no[int(t.get("track_no"))] = t
-            except (TypeError, ValueError):
-                pass
-        shown = max([0] + list(by_no)) + 1
-        shown = min(max(shown, 1), MAX_CHIME_TRACKS)
+        chosen = set(chime_config_players(cfg))
+        known = {eid for eid, _ in players}
+        opts = "".join(
+            f'<option value="{html.escape(eid)}"{" selected" if eid in chosen else ""}>'
+            f'{html.escape(fn)} ({html.escape(eid)})</option>' for eid, fn in players)
+        opts += "".join(f'<option value="{html.escape(eid)}" selected>{html.escape(eid)} (not in HA)</option>'
+                        for eid in sorted(chosen - known))
+        size = min(max(len(players), 3), 10)
         rows = []
-        for n in range(1, shown + 1):
-            t = by_no.get(n, {})
-            chosen = set(chime_track_players(t))
-            known = {eid for eid, _ in players}
-            opts = "".join(
-                f'<option value="{html.escape(eid)}"{" selected" if eid in chosen else ""}>'
-                f'{html.escape(fn)} ({html.escape(eid)})</option>' for eid, fn in players)
-            opts += "".join(f'<option value="{html.escape(eid)}" selected>{html.escape(eid)} (not in HA)</option>'
-                            for eid in sorted(chosen - known))
-            size = min(max(len(players), 2), 6)
-            test = (f'<button class="btn small" type="button" onclick="testTrack({n}, this)">Test</button>'
-                    if t else '<span class="hint">new</span>')
+        for n, e in load_chime_ringtones():
+            kb = f"{int(e.get('size', 0)) / 1024:.0f} KB" if e.get("size") else ""
             rows.append(f"""<tr>
-<td class="mono">{n}</td>
-<td><input type="text" name="name_{n}" value="{html.escape(t.get('name', ''))}" placeholder="Front door"></td>
-<td><select name="players_{n}" multiple size="{size}" style="min-width:260px">{opts}</select></td>
-<td><input type="text" name="media_{n}" value="{html.escape(t.get('media', ''))}" placeholder="media-source://media_source/local/doorbell.mp3"></td>
-<td>{test}</td></tr>""")
+<td class="mono">{n}</td><td>{html.escape(str(e.get('name', '')))}</td>
+<td>{kb}</td><td class="mono">{html.escape(str(e.get('received_at', '')))}</td>
+<td><button class="btn small" type="button" onclick="testTrack({n}, this)">Test</button></td></tr>""")
+        if not rows:
+            rows.append('<tr><td colspan="5" class="hint">None yet. Protect pushes its ringtones '
+                        'shortly after the adopted chime connects.</td></tr>')
         status = ('<span class="pill published">Adopted</span>' if state.get("adopted")
                   else '<span class="pill draft">Not adopted</span>')
         fw = html.escape(sb_config.chime_fw_version(CHIME_STATE_FILE))
@@ -926,7 +906,8 @@ to search the full list of entities that could fill that role.</p>
 <nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
 <h1>Virtual chime {status}</h1>
 <p>Presents a UniFi <b>Smart PoE Chime</b> to Protect. Adopt it in Protect, pair it with a doorbell,
-and pick a ringtone there: each ringtone below is a track that plays on its Home Assistant media players.</p>
+and pick the doorbell's ringtone there. Protect copies its ringtones (the built-in ones and any you upload)
+to the chime, and rings and "Test tone on device" play the chosen one on the speakers below.</p>
 <p class="hint">Firmware {fw}{fw_note}. Protect's firmware updates are simulated: the version is named
 by the image md5 from the firmware catalogue, then the chime reconnects reporting it.</p>
 {err}{saved}
@@ -935,14 +916,19 @@ by the image md5 from the firmware catalogue, then the chime reconnects reportin
     Enabled (advertise the chime to Protect)</label>
   <label class="inline"><input type="checkbox" name="apply_volume" value="1"{" checked" if cfg.get("apply_volume") else ""}>
     Apply Protect's ring volume to the speakers (restored after the ring)</label>
-  <h2>Ringtones</h2>
-  <div class="table-wrap"><table>
-    <thead><tr><th>#</th><th>Name in Protect</th><th>Media players (Ctrl/Cmd-click for several)</th><th>Sound (media URL or media-source URI)</th><th></th></tr></thead>
-    <tbody>{''.join(rows)}</tbody>
-  </table></div>
-  <span class="hint">Fill the last row to add a ringtone; clear a row to remove it. Renaming ringtones restarts the chime so Protect picks up the names.</span>
+  <h2>Speakers</h2>
+  <select name="players" multiple size="{size}" style="min-width:360px">{opts}</select>
+  <span class="hint">Home Assistant media players that play the chime. Ctrl/Cmd-click to choose several.
+  They fetch the ringtone from this container over HTTP on port {CHIME_RINGTONE_PORT}.</span>
   <p><button class="btn" type="submit">Save</button></p>
 </form>
+<div class="card">
+  <h2>Ringtones from Protect</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Track</th><th>Name</th><th>Size</th><th>Received</th><th></th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table></div>
+</div>
 <script>
 function testTrack(n, btn){{
   btn.disabled = true;
@@ -956,18 +942,36 @@ function testTrack(n, btn){{
         self._send(body)
 
 
-MAX_CHIME_TRACKS = 10
+CHIME_RINGTONE_DIR = "/opt/superbridge/ringtones"
+CHIME_RINGTONE_PORT = 8098
 
 
 def load_chime_config():
-    return _load_json(CHIME_CONFIG_FILE, {"enabled": False, "apply_volume": False, "tracks": []})
+    return _load_json(CHIME_CONFIG_FILE, {"enabled": False, "apply_volume": False, "media_players": []})
 
 
-def chime_track_players(track):
-    players = track.get("media_players")
-    if players is None:
-        players = [track["media_player"]] if track.get("media_player") else []
-    return [p for p in players if p]
+def chime_config_players(cfg):
+    """Speakers from chime.json: top-level media_players, or (older files) the
+    union of the per-track lists."""
+    if "media_players" in cfg:
+        return [p for p in cfg.get("media_players") or [] if p]
+    out = []
+    for t in cfg.get("tracks", []):
+        players = t.get("media_players")
+        if players is None:
+            players = [t["media_player"]] if t.get("media_player") else []
+        out += [p for p in players if p and p not in out]
+    return out
+
+
+def load_chime_ringtones():
+    """[(track_no, entry)] for ringtones Protect has pushed that are on disk."""
+    index = _load_json(os.path.join(CHIME_RINGTONE_DIR, "index.json"), {})
+    out = []
+    for k, e in index.items():
+        if k.isdigit() and os.path.exists(os.path.join(CHIME_RINGTONE_DIR, f"{k}.mp3")):
+            out.append((int(k), e))
+    return sorted(out)
 
 
 def restart_chime_service():
