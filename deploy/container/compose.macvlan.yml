@@ -1,0 +1,33 @@
+# SuperBridge on its own LAN IP (macvlan). Recommended: Protect connects in on
+# 443/8080/10001 and more, which a host usually already uses.
+#
+# Edit parent, subnet, gateway, ip_range and ipv4_address for your LAN. Pick an
+# address outside your DHCP pool. Keep mac_address fixed: Protect knows the
+# gateway by it. A macvlan container cannot reach its own Docker host; if Home
+# Assistant runs on the same host, use compose.macvlan-ha-local.yml instead.
+services:
+  superbridge:
+    build: ../..
+    image: superbridge:local
+    container_name: superbridge
+    restart: unless-stopped
+    env_file: superbridge.env
+    # Service-level, not under networks: older Compose (Synology ships 2.20)
+    # rejects a per-network mac_address.
+    mac_address: "02:53:42:00:00:01"
+    volumes:
+      - ./data:/data
+    networks:
+      lan:
+        ipv4_address: 192.168.1.250
+
+networks:
+  lan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0          # host interface on the LAN (e.g. eth0, ovs_eth0, eth0.20)
+    ipam:
+      config:
+        - subnet: 192.168.1.0/24
+          gateway: 192.168.1.1
+          ip_range: 192.168.1.248/29

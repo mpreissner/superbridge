@@ -33,7 +33,7 @@ import fw_catalog
 import sb_config
 from ws_client import encode_ws_frame, decode_frame
 
-BASE = "/opt/superbridge"
+BASE = sb_config.DATA_DIR
 CERT = f"{BASE}/cert.pem"
 KEY = f"{BASE}/key.pem"
 STATE_FILE = f"{BASE}/chime_state.json"

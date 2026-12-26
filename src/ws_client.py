@@ -28,7 +28,7 @@ So this client now:
     (ubnt_avclient_paramAgreement, factoryReset, GetStreamList, etc.)
     per aiport.py's _dispatch_rpc.
 """
-import socket, ssl, sys, datetime, struct, json, time, os, secrets, base64, zlib, subprocess
+import socket, ssl, sys, datetime, struct, json, time, os, secrets, base64, zlib
 
 import sb_config
 
@@ -58,7 +58,7 @@ DEVICE_ID, GUID = sb_config.identity("WS")
 # store.state["management"]["token"] (aiport.py _run_loop / dispatch_rpc paramAgreement
 # handler): adopted survives process restarts, and the one-time adoption token is
 # consumed (popped) the moment Protect confirms adoption via paramAgreement.
-STATE_FILE = "/opt/superbridge/state.json"
+STATE_FILE = sb_config.data_path("state.json")
 
 
 def _load_state():
@@ -244,7 +244,7 @@ def connect_and_handshake(host, port, state, mac=MAC):
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+    ctx.load_cert_chain(sb_config.data_path("cert.pem"), sb_config.data_path("key.pem"))
     conn = ctx.wrap_socket(raw, server_hostname=host)
     log(f"  TLS OK: {conn.version()}")
 
@@ -331,23 +331,17 @@ def connect_and_handshake(host, port, state, mac=MAC):
             state["token"] = None
             _save_state(state)
             log(f"  *** {fn} received -> factory reset: state cleared, restarting services in 1s ***")
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1 && systemctl restart superbridge-lora.service superbridge-ws.service"],
-                start_new_session=True,
-            )
+            sb_config.restart_services("lora", "ws", delay=1)
             return {"status": "ok"}
         if fn == "Reboot":
             # Protect's UI "Restart" command (captured live: functionName='Reboot',
             # empty payload, responseExpected). Ack first, then actually restart:
-            # spawn a detached process that restarts our systemd unit a moment after
+            # spawn a detached process that restarts our service a moment after
             # this reply goes out on the wire, so the ack isn't lost when we die.
-            # Restart=always + the persisted state.json prove the daemon comes back
+            # Restart=always (or the launcher) + the persisted state.json prove the daemon comes back
             # up and reconnects still adopted, same as a real device rebooting.
             log("  *** Reboot received -> restarting superbridge-ws.service in 1s ***")
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1 && systemctl restart superbridge-ws.service"],
-                start_new_session=True,
-            )
+            sb_config.restart_services("ws", delay=1)
             return {"status": "ok"}
         if fn == "GetStreamList":
             return {"list": []}

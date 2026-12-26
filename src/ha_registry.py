@@ -33,7 +33,7 @@ from urllib.parse import urlparse
 import ha_link
 import sb_config
 
-STATE_FILE = "/opt/superbridge/ha_disabled_devices.json"
+STATE_FILE = sb_config.data_path("ha_disabled_devices.json")
 CHECK_SECONDS = 60
 
 

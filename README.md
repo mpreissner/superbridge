@@ -34,13 +34,12 @@ the devices in Protect.
 
 | Unit | Runs | Role |
 |---|---|---|
-| `superbridge-discovery` | `discovery_responder.py` | UniFi discovery replies (UDP 10001) |
+| `superbridge-discovery` | `discovery_responder.py` | UniFi discovery replies (UDP 10001), plus unicast announces to the console while unadopted |
 | `superbridge-https` | `https_responder.py 443` | device HTTPS API used during adoption |
 | `superbridge-ws` | `ws_client.py` | persistent link to Protect (7442) |
 | `superbridge-lora` | `lora_gateway.py` | ucp4 LoRa bridge server (8571), HA-linked sensors, control API on 127.0.0.1:8572 |
 | `superbridge-admin` | `admin_server.py` | admin web UI: HA entities to SuperBridge devices |
 | `superbridge-ws-listener` | `ws_listener.py 8381` | bridge-v2 RPC listener (TLS 8381) |
-| `superbridge-announce` | `announce.py` | discovery broadcast to the console every 10 s |
 | `superbridge-chime` | `chime.py` | virtual UniFi Chime (own MAC, adoption on 8080, ringtones served on 8098) |
 
 The gateway dials out to the console on 7442; nothing listens on 7442 locally.
@@ -121,9 +120,88 @@ Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
 container, to copy `service.js`), and a static IP or DHCP reservation for the
 container, since Protect is told its address.
 
+## Deploy (Docker)
+
+The image runs all the services under one supervisor and keeps everything it
+creates (identity, TLS cert, Protect JS, HA settings, state) in `/data`.
+Examples are in `deploy/container/`.
+
+```sh
+cd deploy/container
+cp superbridge.env.example superbridge.env   # set CONSOLE_IP and the SSH login
+$EDITOR compose.macvlan.yml                  # parent, subnet, IP, MAC
+docker compose -f compose.macvlan.yml up -d --build
+docker compose -f compose.macvlan.yml logs -f
+```
+
+On first start the container SSHes into the console once to copy Protect's
+JS (nothing from Ubiquiti is in the image), creates a new gateway identity and
+starts. It re-copies the JS on its own after a Protect update. Then adopt the
+gateway in Protect and open the admin UI at `http://<container IP>:8099`.
+
+### Networking
+
+| File | Mode | When |
+|---|---|---|
+| `compose.macvlan.yml` | macvlan (default) | HA runs on another host |
+| `compose.macvlan-ha-local.yml` | macvlan plus a bridge | HA runs on the same Docker host |
+| `compose.host.yml` | host network | the host uses none of the ports below |
+
+Protect connects to fixed ports on the gateway's IP (443, 8080, 8381, 8571 TCP
+and 10001 UDP), and SuperBridge also listens on 8097, 8098 and 8099. Those
+often clash with a reverse proxy or the UniFi Network application, so the
+default gives the container its own IP and MAC with macvlan. The container
+checks its ports at start and exits naming any that are taken.
+
+With macvlan:
+
+- Pick an IP outside your DHCP pool and keep `mac_address` fixed: Protect
+  knows the gateway by its MAC.
+- A macvlan container can't talk to its own Docker host. If HA is on the same
+  host, use `compose.macvlan-ha-local.yml` and point SuperBridge at
+  `http://host.docker.internal:8123`. HA's speakers still fetch audio from
+  the container's LAN IP.
+- On Proxmox, a Docker LXC needs `nesting=1,keyctl=1`, and if the Proxmox
+  firewall is on for its NIC, `macfilter=0`.
+- ipvlan L2 works too if your switch or host refuses extra MACs: change the
+  driver to `ipvlan` and drop `mac_address` (the container then shares the
+  host's MAC).
+
+### Different VLAN from the console
+
+Protect only finds new devices by broadcast, which doesn't cross VLANs. While
+the gateway (or the chime) isn't adopted, SuperBridge sends its discovery
+reply straight to Protect's discovery socket. That port is random and changes
+when Protect restarts, so SuperBridge reads it from the console over SSH
+(`ANNOUNCE_PORT=auto`). Set a number to fix it, or `off` on the same VLAN if
+you prefer. Firewall rules needed:
+
+- console → SuperBridge: TCP 443, 8080, 8381, 8571
+- SuperBridge → console: TCP 22 and 7442, UDP to any high port
+- HA → SuperBridge: TCP 8097, 8098 (siren audio, ringtones)
+- you → SuperBridge: TCP 8099 (admin UI)
+
+### Settings and data
+
+`superbridge.env` holds `CONSOLE_IP` and the console SSH login
+(`NVR_SSH_PASSWORD`, or `NVR_SSH_PASSWORD_FILE` pointing at a Docker secret).
+`HA_URL` and `HA_TOKEN` there are written to the admin settings on first start
+only. Back up `./data`: losing it means a new identity and adopting again.
+
+Synology Container Manager can't create a macvlan network in its UI, but a
+Project can: copy the source tree to a folder in the `docker` share, put
+`compose.macvlan.yml` and `superbridge.env` at its top with `build: .`, and
+create a Project from that folder. No SSH needed. Set `parent` to the NAS's
+LAN interface: `bond0` with bonded ports, `ovs_eth0` with Open vSwitch on,
+otherwise `eth0`. Container Manager ships an older Docker (24) and Compose
+(2.20), so `compose.macvlan-ha-local.yml` doesn't work there. Shared folders
+on DSM default to open ACLs: restrict the project folder to administrators,
+since `superbridge.env` and `data/` hold the console password and HA token.
+Docker Desktop on Mac or Windows isn't supported.
+
 ## Not yet
 
-- Packaging other than Proxmox LXC (Docker, Home Assistant add-on).
+- Home Assistant add-on.
 - Glass break "When armed" against an armed Protect alarm system (untested).
 
 ## Loop prevention

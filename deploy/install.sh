@@ -8,6 +8,7 @@
 #   install.sh --packages         install missing packages only (needs internet)
 #   install.sh --missing-packages print the packages not yet installed
 #   install.sh --refresh-catalog  refresh the sensor firmware catalogue (needs fw-update.ui.com)
+#   install.sh --container-init   Docker entrypoint: first-start identity, Protect JS upkeep
 #
 # --new and --upgrade also refresh the catalogue when fw-update.ui.com answers.
 #
@@ -31,11 +32,14 @@ umask 022
 # pct exec passes the node's LANG through; the CT rarely has that locale.
 export LANG=C.UTF-8 LC_ALL=C.UTF-8
 
-APP=/opt/superbridge
-ETC=/etc/superbridge
-ENV_FILE=$ETC/superbridge.env
-ANSWERS=/root/.superbridge-install.env
-UNITS=(admin announce chime discovery https lora ws-listener ws)
+# The Docker image points these at /data; the LXC install uses the defaults.
+APP=${SUPERBRIDGE_DATA:-/opt/superbridge}
+ENV_FILE=${SUPERBRIDGE_ENV:-/etc/superbridge/superbridge.env}
+ETC=$(dirname "$ENV_FILE")
+ANSWERS=${SUPERBRIDGE_ANSWERS:-/root/.superbridge-install.env}
+UNITS=(admin chime discovery https lora ws-listener ws)
+# Retired units, stopped and removed on upgrade.
+OLD_UNITS=(announce)
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_JS=""
 HEALTH_RC=0
@@ -128,6 +132,13 @@ install_code() {
     for u in "${UNITS[@]}"; do
         install -m 644 "$BUNDLE/deploy/superbridge-$u.service" /etc/systemd/system/
     done
+    for u in "${OLD_UNITS[@]}"; do
+        if [[ -f "/etc/systemd/system/superbridge-$u.service" ]]; then
+            log "removing retired unit superbridge-$u"
+            systemctl disable -q --now "superbridge-$u" 2>/dev/null || true
+            rm -f "/etc/systemd/system/superbridge-$u.service" "$APP/$u.py" "$APP/$u.log"
+        fi
+    done
     systemctl daemon-reload
 }
 
@@ -159,7 +170,9 @@ new_identity() {
     [[ -n "${CONSOLE_IP:-}" ]] || die "CONSOLE_IP not given"
     valid_ip "$CONSOLE_IP" || die "CONSOLE_IP '$CONSOLE_IP' is not an IPv4 address"
     local gw_ip=${GATEWAY_IP:-$(ip -4 route get "$CONSOLE_IP" | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
-    local gw_mac=${GATEWAY_MAC:-$(cat "/sys/class/net/$(default_iface)/address")}
+    local dev
+    dev=$(ip -4 route get "$CONSOLE_IP" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+    local gw_mac=${GATEWAY_MAC:-$(cat "/sys/class/net/${dev:-$(default_iface)}/address")}
     valid_ip "$gw_ip" || die "could not determine GATEWAY_IP"
     valid_mac "$gw_mac" || die "GATEWAY_MAC '$gw_mac' is not a MAC address"
     [[ -n "${CONTROLLER_ID:-}" ]] || die "console anonymous_device_id not read from the NVR"
@@ -172,7 +185,7 @@ new_identity() {
         "HOSTNAME_TAG=USL Gateway" \
         "DEVICE_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
         "GUID=$(python3 -c 'import uuid; print(uuid.uuid4())')" \
-        "ANNOUNCE_INTERVAL=10"
+        "CHIME_MAC=$(python3 -c 'import os; print("02:53:c1:" + ":".join("%02x" % b for b in os.urandom(3)))')"
 }
 
 # Legacy (hand-built) installs kept identity in the Python files, the ws unit
@@ -276,11 +289,22 @@ ensure_cert() {
 
 # ---------------------------------------------------------------- Protect JS
 
+# All NVR SSH/scp calls share one connection (ControlMaster), so an install
+# opens one TCP session instead of one per command: a burst of new SSH
+# connections looks like a scan to an IPS, which may then block us.
+NVR_SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10
+    -o PubkeyAuthentication=no -o LogLevel=ERROR
+    -o ControlMaster=auto -o "ControlPath=${SUPERBRIDGE_RUN_DIR:-/run}/sb-nvr-%C"
+    -o ControlPersist=60)
+
 nvr_ssh() {
     # The password travels in SSHPASS (environment), never argv.
-    SSHPASS="$NVR_SSH_PASSWORD" sshpass -e ssh -o StrictHostKeyChecking=accept-new \
-        -o ConnectTimeout=10 -o PubkeyAuthentication=no -o LogLevel=ERROR \
+    SSHPASS="$NVR_SSH_PASSWORD" sshpass -e ssh "${NVR_SSH_OPTS[@]}" \
         "$NVR_SSH_USER@$CONSOLE_IP" "$@"
+}
+
+nvr_ssh_close() {
+    ssh "${NVR_SSH_OPTS[@]}" -O exit "$NVR_SSH_USER@$CONSOLE_IP" 2>/dev/null || true
 }
 
 extract_protect_js() {
@@ -303,13 +327,14 @@ extract_protect_js() {
 
     SERVICE_JS=$(mktemp /tmp/service.XXXXXX.js)
     log "copying service.js from the NVR"
-    SSHPASS="$NVR_SSH_PASSWORD" sshpass -e scp -q -o StrictHostKeyChecking=accept-new \
-        -o PubkeyAuthentication=no -o LogLevel=ERROR \
+    SSHPASS="$NVR_SSH_PASSWORD" sshpass -e scp -q "${NVR_SSH_OPTS[@]}" \
         "$NVR_SSH_USER@$CONSOLE_IP:/usr/share/unifi-protect/app/service.js" "$SERVICE_JS" \
         || die "could not copy /usr/share/unifi-protect/app/service.js from the NVR"
     log "service.js: $(stat -c %s "$SERVICE_JS") bytes"
 
-    node "$APP/tools/extract_protect_js.js" "$SERVICE_JS" "$APP" "$version" \
+    local extractor="$BUNDLE/deploy/extract_protect_js.js"
+    [[ -f "$extractor" ]] || extractor="$APP/tools/extract_protect_js.js"
+    node "$extractor" "$SERVICE_JS" "$APP" "$version" \
         || die "Protect JS extraction failed for Protect ${version:-unknown}; send the deploy log"
     rm -f "$SERVICE_JS"; SERVICE_JS=""
     js_selftest || die "Protect JS self-test failed after extraction"
@@ -462,6 +487,74 @@ do_upgrade() {
     health upgrade
 }
 
+# ---------------------------------------------------------------- container
+
+protect_version_now() { nvr_ssh "dpkg-query -W -f='\${Version}' unifi-protect" 2>/dev/null || true; }
+
+protect_version_extracted() {
+    python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('protect_version',''))" \
+        "$APP/protect_js.json" 2>/dev/null || true
+}
+
+refresh_gateway_ip() {
+    # A container's IP is the network's to give: follow it unless pinned in
+    # the environment. Protect connects back to GATEWAY_IP, so a stale value
+    # would leave the device offline after a move. The MAC stays as stored.
+    local cur want
+    cur=$(sed -n 's/^GATEWAY_IP=//p' "$ENV_FILE")
+    want=${GATEWAY_IP:-$(ip -4 route get "$CONSOLE_IP" | sed -n 's/.* src \([0-9.]*\).*/\1/p')}
+    valid_ip "$want" || { log "could not determine this container's IP; keeping GATEWAY_IP=$cur"; return; }
+    if [[ $want != "$cur" ]]; then
+        sed -i "s/^GATEWAY_IP=.*/GATEWAY_IP=$want/" "$ENV_FILE"
+        log "GATEWAY_IP changed: $cur -> $want"
+    fi
+    local stored dev now
+    stored=$(sed -n 's/^GATEWAY_MAC=//p' "$ENV_FILE")
+    dev=$(ip -4 route get "$CONSOLE_IP" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+    now=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
+    if [[ -n $now && ${now,,} != "${stored,,}" ]]; then
+        log "note: interface MAC $now differs from the stored GATEWAY_MAC $stored (pin mac_address in compose to keep them equal)"
+    fi
+}
+
+do_container_init() {
+    log "SuperBridge $(cat "$BUNDLE/VERSION"), data in $APP"
+    mkdir -p "$APP/kdf" "$APP/crypto_helper"
+    install -m 755 "$BUNDLE/src/kdf/kdf_cli.js" "$APP/kdf/"
+    install -m 644 "$BUNDLE/src/crypto_helper/e_func.js" "$APP/crypto_helper/"
+    local have_pw=0
+    [[ -n "${NVR_SSH_PASSWORD:-}" ]] && have_pw=1
+
+    if [[ ! -f "$ENV_FILE" ]]; then
+        log "first start: creating the site identity"
+        [[ -n "${CONSOLE_IP:-}" ]] || die "set CONSOLE_IP (the Protect console's IP) for the first start"
+        ((have_pw)) || die "set NVR_SSH_PASSWORD or NVR_SSH_PASSWORD_FILE for the first start (the Protect JS is extracted from the console)"
+        extract_protect_js
+        new_identity
+    else
+        CONSOLE_IP=$(sed -n 's/^CONSOLE_IP=//p' "$ENV_FILE")
+        refresh_gateway_ip
+        local need=0 now was
+        js_selftest || { need=1; log "Protect JS missing or failing its self-test"; }
+        if ((have_pw && ! need)); then
+            now=$(protect_version_now); was=$(protect_version_extracted)
+            if [[ -n $now && $now != "$was" ]]; then
+                need=1; log "Protect changed: ${was:-unknown} -> $now"
+            fi
+        fi
+        if ((need)); then
+            ((have_pw)) || die "the Protect JS needs (re-)extracting: set NVR_SSH_PASSWORD or NVR_SSH_PASSWORD_FILE"
+            extract_protect_js
+        else
+            log "keeping existing Protect JS"
+        fi
+    fi
+    nvr_ssh_close
+    ensure_cert
+    [[ -f "$APP/ha_config.json" ]] || write_ha_config
+    [[ -f "$APP/fw_catalog.json" ]] || refresh_catalog optional
+}
+
 main() {
     [[ $EUID -eq 0 ]] || die "run as root"
     load_answers
@@ -471,10 +564,11 @@ main() {
         --packages) install_packages ;;
         --missing-packages) missing_packages ;;
         --refresh-catalog) refresh_catalog ;;
+        --container-init) do_container_init ;;
         --migrate-preview)
             if [[ -f "$ENV_FILE" ]]; then cat "$ENV_FILE"; else legacy_env; fi ;;
         --health) health upgrade ;;
-        *) sed -n '2,28p' "${BASH_SOURCE[0]}"; exit 1 ;;
+        *) sed -n '2,29p' "${BASH_SOURCE[0]}"; exit 1 ;;
     esac
     exit "$HEALTH_RC"
 }

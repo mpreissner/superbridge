@@ -5,15 +5,43 @@ Nothing site-specific or Protect-derived is hardcoded in the services:
 - Site identity (console IP, gateway IP/MAC, device ids) comes from the
   environment, which systemd fills from /etc/superbridge/superbridge.env. When
   a service is run by hand without systemd, the same file is read directly.
-- Handshake constants come from /opt/superbridge/protect_js.json, written by
+- Handshake constants come from <data dir>/protect_js.json, written by
   deploy/extract_protect_js.js from the user's own Protect install.
 """
 import json
 import os
+import subprocess
 import uuid
 
+# Where state, certs, config and the extracted Protect JS live. The LXC
+# install keeps code and state together in /opt/superbridge; the container
+# image sets SUPERBRIDGE_DATA=/data.
+DATA_DIR = os.environ.get("SUPERBRIDGE_DATA", "/opt/superbridge")
+
+
+def data_path(*parts):
+    return os.path.join(DATA_DIR, *parts)
+
+
+# Set by the container launcher (src/launcher.py): it keeps <name>.pid files
+# here and restarts any service that exits. Unset under systemd.
+RUN_DIR = os.environ.get("SUPERBRIDGE_RUN_DIR", "")
+
+
+def restart_services(*names, delay=0):
+    """Restart services by short name ("ws", "lora", "chime", ...), detached,
+    after `delay` seconds, so the caller can restart itself and still finish
+    its reply. systemd units on the LXC; the launcher's children in Docker."""
+    if RUN_DIR:
+        pids = " ".join(f'"$(cat {RUN_DIR}/{n}.pid 2>/dev/null)"' for n in names)
+        cmd = f"sleep {delay}; kill {pids}"
+    else:
+        cmd = f"sleep {delay}; systemctl restart " + " ".join(f"superbridge-{n}.service" for n in names)
+    subprocess.Popen(["sh", "-c", cmd], start_new_session=True)
+
+
 ENV_FILE = os.environ.get("SUPERBRIDGE_ENV", "/etc/superbridge/superbridge.env")
-PROTECT_JS_FILE = os.environ.get("SUPERBRIDGE_PROTECT_JS", "/opt/superbridge/protect_js.json")
+PROTECT_JS_FILE = os.environ.get("SUPERBRIDGE_PROTECT_JS", data_path("protect_js.json"))
 
 _file_env = None
 
@@ -81,11 +109,11 @@ def chime_identity():
 CHIME_BASELINE_FW = "1.7.18"
 
 
-def chime_fw_version(state_file="/opt/superbridge/chime_state.json"):
+def chime_fw_version(state_file=None):
     """The firmware version the virtual chime reports: the one its last
     simulated update installed (chime_state.json fw_version), else baseline."""
     try:
-        with open(state_file) as f:
+        with open(state_file or data_path("chime_state.json")) as f:
             ver = json.load(f).get("fw_version")
         if isinstance(ver, str) and ver.count(".") == 2:
             return ver
@@ -115,3 +143,37 @@ def protect_constants():
             "magic": int(meta["bridge_info_magic"]),
         }
     return _protect
+
+
+# ---------------------------------------------------------------- console SSH
+# The container keeps the NVR SSH password (it re-extracts the Protect JS after
+# Protect upgrades); the LXC install does not, and these return None there.
+
+def nvr_password():
+    path = os.environ.get("NVR_SSH_PASSWORD_FILE")
+    if path:
+        try:
+            with open(path) as f:
+                return f.read().strip() or None
+        except OSError:
+            return None
+    return env("NVR_SSH_PASSWORD", "") or None
+
+
+def nvr_ssh(command, timeout=20):
+    """Run `command` on the console over SSH; return stdout, or None when no
+    password is available or the command fails. The password travels in
+    SSHPASS (environment), never argv."""
+    password = nvr_password()
+    if not password:
+        return None
+    argv = ["sshpass", "-e", "ssh", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={data_path('known_hosts')}",
+            "-o", "ConnectTimeout=10", "-o", "PubkeyAuthentication=no", "-o", "LogLevel=ERROR",
+            f"{env('NVR_SSH_USER', 'root')}@{env('CONSOLE_IP')}", command]
+    try:
+        r = subprocess.run(argv, env={**os.environ, "SSHPASS": password},
+                           capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None

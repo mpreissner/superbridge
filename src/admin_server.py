@@ -20,7 +20,7 @@ to the full role-matching list, unranked.
 
 Pure stdlib http.server + requests (for the HA REST calls) - no other deps.
 
-Config/state files (all in /opt/superbridge/, same convention as
+Config/state files (all in the data dir, /opt/superbridge or /data, same convention as
 ws_client.py's state.json):
   ha_config.json  -> {"base_url": "...", "token": "..."}
   entity_map.json -> {"devices": [{"id","name","superlink_type","published": bool,
@@ -33,7 +33,6 @@ import json
 import os
 import re
 import html
-import subprocess
 import threading
 import time
 import uuid
@@ -44,10 +43,10 @@ import requests
 
 import sb_config
 
-HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
-ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
-CHIME_CONFIG_FILE = "/opt/superbridge/chime.json"
-CHIME_STATE_FILE = "/opt/superbridge/chime_state.json"
+HA_CONFIG_FILE = sb_config.data_path("ha_config.json")
+ENTITY_MAP_FILE = sb_config.data_path("entity_map.json")
+CHIME_CONFIG_FILE = sb_config.data_path("chime.json")
+CHIME_STATE_FILE = sb_config.data_path("chime_state.json")
 PORT = 8099
 
 # Sentinel role value meaning "no HA entity backs this slot - synthesize a
@@ -1597,14 +1596,14 @@ function testTrack(n, btn){{
         self._send(body)
 
 
-CHIME_RINGTONE_DIR = "/opt/superbridge/ringtones"
+CHIME_RINGTONE_DIR = sb_config.data_path("ringtones")
 CHIME_RINGTONE_PORT = 8098
 
 
 CHIME_NAME_MAX = 64
 
 
-LORA_SENSORS_FILE = "/opt/superbridge/lora_sensors.json"
+LORA_SENSORS_FILE = sb_config.data_path("lora_sensors.json")
 
 
 def stored_siren_rtttl(device_id):
@@ -1654,7 +1653,7 @@ def load_chime_ringtones():
 
 
 def restart_chime_service():
-    subprocess.Popen(["systemctl", "restart", "superbridge-chime.service"], start_new_session=True)
+    sb_config.restart_services("chime")
 
 
 def main():

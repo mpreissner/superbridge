@@ -2,7 +2,7 @@
 """SuperBridge bridge-v2 listener: TLS + WebSocket server on :8381 that answers
 Protect's bridgeInfoGet / authKeys / authSecret / discStart / resvsGet RPCs.
 
-Runtime dependency (NOT in this repo): /opt/superbridge/crypto_helper/e_func.js
+Runtime dependency (NOT in this repo): <data dir>/crypto_helper/e_func.js
 and the Protect-derived modules it loads. They are extracted from the user's own
 Protect install and must never be committed.
 """
@@ -21,11 +21,11 @@ PROCESS_START_TIME = time.time()
 FIRMWARE_VERSION = "2.2.0"
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+ctx.load_cert_chain(sb_config.data_path("cert.pem"), sb_config.data_path("key.pem"))
 
 # The device's own TLS server certificate's sha256 fingerprint (what the NVR's
 # TLS socket sees as our peer cert). Required for the authSecret challenge-response.
-with open("/opt/superbridge/cert.pem", "rb") as f:
+with open(sb_config.data_path("cert.pem"), "rb") as f:
     _cert_pem = f.read()
 _cert = x509.load_pem_x509_certificate(_cert_pem, default_backend())
 OUR_CERT_FINGERPRINT = hashlib.sha256(_cert.public_bytes(Encoding.DER)).digest()
@@ -33,7 +33,7 @@ OUR_CERT_FINGERPRINT = hashlib.sha256(_cert.public_bytes(Encoding.DER)).digest()
 # Fixed constant used by Protect in bridgeInfoGet nonce seeding; extracted
 # from the local Protect install at deploy time (protect_js.json).
 MAGIC_I = sb_config.protect_constants()["magic"]
-E_FUNC_DIR = "/opt/superbridge/crypto_helper"
+E_FUNC_DIR = sb_config.data_path("crypto_helper")
 
 def S(n):
     """24-byte secretbox nonce: zero-padded, value written big-endian into the last 8 bytes."""

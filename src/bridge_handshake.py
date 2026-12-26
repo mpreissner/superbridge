@@ -40,7 +40,7 @@ import nacl.bindings as sodium
 
 import sb_config
 
-KDF_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "kdf")
+KDF_DIR = sb_config.data_path("kdf")
 KDF_CLI = os.path.join(KDF_DIR, "kdf_cli.js")
 
 _PROTECT = sb_config.protect_constants()

@@ -21,8 +21,9 @@ import re
 import sys
 import urllib.parse
 import urllib.request
+import sb_config
 
-CATALOG_FILE = os.environ.get("SUPERBRIDGE_FW_CATALOG", "/opt/superbridge/fw_catalog.json")
+CATALOG_FILE = os.environ.get("SUPERBRIDGE_FW_CATALOG", sb_config.data_path("fw_catalog.json"))
 FUS_URL = "https://fw-update.ui.com/api/firmware-latest"
 # FUS product -> platform: each USL sensor type (lora_gateway SENSOR_PROFILES,
 # all st50h per module 38067) and the UP Chime PoE (chime.py).

@@ -14,9 +14,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import sb_config
 
-HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
-ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
+HA_CONFIG_FILE = sb_config.data_path("ha_config.json")
+ENTITY_MAP_FILE = sb_config.data_path("entity_map.json")
 
 POLL_SECONDS = 2
 
@@ -37,7 +38,7 @@ LINKED_TYPES = {
 # Test sensors: advertised like published devices but backed by no HA
 # entities; their state is set through lora_gateway's control endpoint.
 # Remove an entry (and the sensor from Protect) once real devices exist.
-TEST_SENSORS_FILE = "/opt/superbridge/test_sensors.json"
+TEST_SENSORS_FILE = sb_config.data_path("test_sensors.json")
 
 
 def _load_json(path, default):

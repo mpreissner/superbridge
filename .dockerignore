@@ -1,0 +1,13 @@
+# Only what the Dockerfile copies; never Ubiquiti material or local state.
+*
+!VERSION
+!src/
+!deploy/install.sh
+!deploy/extract_protect_js.js
+!deploy/container/entrypoint.sh
+src/__pycache__
+src/kdf/mod*.js
+src/crypto_helper/mod*.js
+**/protect_js.json
+**/*.pem
+**/service.js

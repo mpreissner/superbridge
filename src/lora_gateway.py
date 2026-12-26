@@ -101,6 +101,7 @@ import fw_catalog
 import ha_link
 import ha_registry
 import siren
+import sb_config
 
 # === LoRa application-layer message codec, ground-truthed from service.js
 # module 70666 (encodeMessage/decodeMessage). Header is always
@@ -117,7 +118,7 @@ MSG_FACTORY_RESET = 7  # module 70666 MessageId; sent by Protect's sensor unadop
 # the truth. Reporting adopted:false for a sensor Protect has adopted makes its
 # discovery handler treat it as factory-reset: credentials wiped, device
 # disconnected, canAdopt=true (no Remove button). Survives gateway resets.
-LORA_SENSORS_FILE = "/opt/superbridge/lora_sensors.json"
+LORA_SENSORS_FILE = sb_config.data_path("lora_sensors.json")
 _sensors_lock = threading.Lock()
 
 
@@ -374,7 +375,7 @@ MSG_FIRMWARE_CHUNK_REQUEST = 16
 MSG_FIRMWARE_CHUNK_RESPONSE = 17
 FW_CHUNK_CONTINUE, FW_CHUNK_ERROR, FW_CHUNK_COMPLETED = 0, 1, 2
 FW_MAX_CHUNK = 239 - 4  # max LoRa payload minus the offset field
-FW_CAPTURE_DIR = "/opt/superbridge/captures"  # Ubiquiti firmware: never commit
+FW_CAPTURE_DIR = sb_config.data_path("captures")  # Ubiquiti firmware: never commit
 _fw_transfers = {}  # norm mac -> {"size": int, "buf": bytearray, "received": int}
 
 
@@ -685,8 +686,8 @@ def encode_property_report(message_tag: int, props) -> bytes:
 
 BIND_HOST = "0.0.0.0"
 BIND_PORT = 8571
-CERT = "/opt/superbridge/cert.pem"
-KEY = "/opt/superbridge/key.pem"
+CERT = sb_config.data_path("cert.pem")
+KEY = sb_config.data_path("key.pem")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 # Our own self-assigned bridge id, returned verbatim in bridgeInfoGet's

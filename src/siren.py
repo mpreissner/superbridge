@@ -30,7 +30,7 @@ import wave
 import ha_link
 import sb_config
 
-BASE = "/opt/superbridge"
+BASE = sb_config.DATA_DIR
 HA_CONFIG_FILE = f"{BASE}/ha_config.json"
 AUDIO_DIR = f"{BASE}/siren_audio"
 SIREN_AUDIO_PORT = 8097  # plain HTTP: HA media players fetch the tone here

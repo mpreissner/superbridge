@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-import http.server, ssl, json, sys, datetime, os, subprocess
+import http.server, ssl, json, sys, datetime, os
 
 import sb_config
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 443
-STATE_FILE = "/opt/superbridge/state.json"
+STATE_FILE = sb_config.data_path("state.json")
 
 
 def _is_adopted():
@@ -72,13 +72,13 @@ def store_adoption_token(body):
         json.dump({"adopted": False, "token": token}, f)
     os.replace(tmp, STATE_FILE)
     print(f"  stored adoption token in {STATE_FILE}; restarting superbridge-ws", flush=True)
-    subprocess.Popen(["systemctl", "restart", "superbridge-ws.service"], start_new_session=True)
+    sb_config.restart_services("ws")
 
     def log_message(self, fmt, *args):
         pass
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+ctx.load_cert_chain(sb_config.data_path("cert.pem"), sb_config.data_path("key.pem"))
 
 httpd = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
 httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
