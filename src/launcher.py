@@ -13,6 +13,8 @@ is the main process (under tini), and it:
 - restarts a service that exits: at once if it was killed by a signal (a
   restart asked for through sb_config.restart_services), otherwise with
   backoff from 1 s doubling to 30 s, reset once it has run for 60 s;
+- runs the gateway services (sb_config.GATEWAY_SERVICES) only while the
+  gateway is enabled, starting or stopping them when the admin UI flips it;
 - forwards SIGTERM/SIGINT to all services, waits 10 s, then kills them.
 """
 import errno
@@ -40,17 +42,17 @@ SERVICES = {
     "admin": ("admin_server.py", []),
 }
 
-# (proto, host, port, what usually holds it on a shared host)
+# (proto, host, port, what usually holds it on a shared host, gateway only)
 PORTS = [
-    ("tcp", "0.0.0.0", 443, "a reverse proxy or another web server"),
-    ("tcp", "0.0.0.0", 8381, ""),
-    ("tcp", "0.0.0.0", 8571, ""),
-    ("tcp", "0.0.0.0", 8080, "the UniFi Network application or a web UI"),
-    ("tcp", "0.0.0.0", 8097, ""),
-    ("tcp", "0.0.0.0", 8098, ""),
-    ("tcp", "0.0.0.0", 8099, "a Home Assistant add-on or another web UI"),
-    ("tcp", "127.0.0.1", 8572, ""),
-    ("udp", "0.0.0.0", 10001, "the UniFi Network application (device discovery)"),
+    ("tcp", "0.0.0.0", 443, "a reverse proxy or another web server", True),
+    ("tcp", "0.0.0.0", 8381, "", True),
+    ("tcp", "0.0.0.0", 8571, "", True),
+    ("tcp", "0.0.0.0", 8080, "the UniFi Network application or a web UI", False),
+    ("tcp", "0.0.0.0", 8097, "", True),
+    ("tcp", "0.0.0.0", 8098, "", False),
+    ("tcp", "0.0.0.0", 8099, "a Home Assistant add-on or another web UI", False),
+    ("tcp", "127.0.0.1", 8572, "", True),
+    ("udp", "0.0.0.0", 10001, "the UniFi Network application (device discovery)", False),
 ]
 
 _print_lock = threading.Lock()
@@ -65,7 +67,12 @@ def log(msg):
 
 def port_check():
     busy = []
-    for proto, host, port, hint in PORTS:
+    gateway = sb_config.gateway_enabled()
+    if not gateway:
+        log("gateway disabled: skipping its ports (443, 8097, 8381, 8571, 8572)")
+    for proto, host, port, hint, gateway_only in PORTS:
+        if gateway_only and not gateway:
+            continue
         kind = socket.SOCK_STREAM if proto == "tcp" else socket.SOCK_DGRAM
         s = socket.socket(socket.AF_INET, kind)
         try:
@@ -98,6 +105,8 @@ class Service:
         self.name, self.script, self.args = name, script, args
         self.proc = None
         self.backoff = 1.0
+        self.gated = name in sb_config.GATEWAY_SERVICES
+        self.held = False  # gateway service kept stopped while disabled
 
     def start(self, env):
         argv = [sys.executable, os.path.join(SRC, self.script)]
@@ -121,13 +130,40 @@ class Service:
 
 
 def supervise(services, env):
+    gateway = sb_config.gateway_enabled()
     for s in services:
-        s.start(env)
-    log(f"started {len(services)} services: {', '.join(s.name for s in services)}")
+        if s.gated and not gateway:
+            s.held = True  # started when the gateway is enabled
+        else:
+            s.start(env)
+    running = [s.name for s in services if not s.held]
+    log(f"started {len(running)} services: {', '.join(running)}")
+    if not gateway:
+        log("gateway disabled: not running " + ", ".join(sb_config.GATEWAY_SERVICES))
     due = {}  # name -> monotonic time to restart
     while not _stopping.is_set():
         now = time.monotonic()
+        enabled = sb_config.gateway_enabled()
+        if enabled != gateway:
+            gateway = enabled
+            log("gateway " + ("enabled: starting" if gateway else "disabled: stopping") + " "
+                + ", ".join(sb_config.GATEWAY_SERVICES))
         for s in services:
+            if s.gated and not gateway:
+                s.held = True
+                due.pop(s.name, None)
+                if s.proc and s.proc.poll() is None:
+                    s.proc.terminate()
+                    try:  # no stale pid for restart_services to kill
+                        os.remove(os.path.join(RUN_DIR, f"{s.name}.pid"))
+                    except OSError:
+                        pass
+                continue
+            if s.held:
+                if s.proc is None or s.proc.poll() is not None:
+                    s.held, s.backoff = False, 1.0
+                    s.start(env)
+                continue
             if s.name in due:
                 if now >= due[s.name]:
                     del due[s.name]

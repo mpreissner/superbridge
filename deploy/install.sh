@@ -372,30 +372,46 @@ health() {
     # shellcheck disable=SC1090
     . "$ENV_FILE"
     set +a
+    # With the gateway disabled in the admin UI, its units are skipped by
+    # ExecCondition and its ports and console link are not expected.
+    local gw=1 units=() ports=(8099)
+    python3 "$APP/sb_config.py" gateway-enabled 2>/dev/null || gw=0
+    for u in "${UNITS[@]}"; do
+        if ((gw)) || [[ ! " https lora ws-listener ws " =~ " $u " ]]; then units+=("$u"); fi
+    done
+    ((gw)) && ports=(443 8381 8571 8099)
+    ((gw)) || log "gateway disabled: skipping https, lora, ws-listener, ws, their ports and the console link"
     log "health check (waiting up to 60s for services)"
     local deadline=$((SECONDS + 60))
     while :; do
         local ok=1
-        for u in "${UNITS[@]}"; do systemctl is-active -q "superbridge-$u" || ok=0; done
-        for p in 443 8381 8571 8099 8572; do has_output ss -Hltn "sport = :$p" || ok=0; done
+        for u in "${units[@]}"; do systemctl is-active -q "superbridge-$u" || ok=0; done
+        for p in "${ports[@]}"; do has_output ss -Hltn "sport = :$p" || ok=0; done
+        if ((gw)); then
+            has_output ss -Hltn "src 127.0.0.1:8572" || ok=0
+            has_output ss -Htn state established "dst $CONSOLE_IP:${CONSOLE_PORT:-7442}" || ok=0
+        fi
         has_output ss -Hlun "sport = :10001" || ok=0
-        has_output ss -Htn state established "dst $CONSOLE_IP:${CONSOLE_PORT:-7442}" || ok=0
         ((ok)) && break
         ((SECONDS >= deadline)) && break
         sleep 3
     done
-    for u in "${UNITS[@]}"; do
+    for u in "${units[@]}"; do
         if systemctl is-active -q "superbridge-$u"; then log "✓ superbridge-$u active"
         else log "✗ superbridge-$u $(systemctl is-active "superbridge-$u" || true)"; fail=1
              journalctl -u "superbridge-$u" -n 15 --no-pager 2>/dev/null | sed 's/^/[install]     /' || true
         fi
     done
-    for p in 443 8381 8571 8099; do
+    for p in "${ports[@]}"; do
         if has_output ss -Hltn "sport = :$p"; then log "✓ TCP $p listening"; else log "✗ TCP $p not listening"; fail=1; fi
     done
-    if has_output ss -Hltn "src 127.0.0.1:8572"; then log "✓ TCP 127.0.0.1:8572 listening"; else log "✗ TCP 127.0.0.1:8572 not listening"; fail=1; fi
+    if ((gw)); then
+        if has_output ss -Hltn "src 127.0.0.1:8572"; then log "✓ TCP 127.0.0.1:8572 listening"; else log "✗ TCP 127.0.0.1:8572 not listening"; fail=1; fi
+    fi
     if has_output ss -Hlun "sport = :10001"; then log "✓ UDP 10001 listening"; else log "✗ UDP 10001 not listening"; fail=1; fi
-    if has_output ss -Htn state established "dst $CONSOLE_IP:${CONSOLE_PORT:-7442}"; then
+    if ((!gw)); then
+        :
+    elif has_output ss -Htn state established "dst $CONSOLE_IP:${CONSOLE_PORT:-7442}"; then
         log "✓ connected to console $CONSOLE_IP:${CONSOLE_PORT:-7442}"
     elif [[ $mode == new ]]; then
         log "! not connected to console $CONSOLE_IP:${CONSOLE_PORT:-7442} yet (warning on a new deploy)"; warnws=1

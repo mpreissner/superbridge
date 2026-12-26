@@ -973,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/entities":
             self.page_entities(query)
         elif parsed.path == "/devices":
-            self.page_devices()
+            self.page_devices(query)
         elif parsed.path == "/api/roles":
             self.api_roles(query)
         elif parsed.path == "/api/candidates":
@@ -999,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
             self.redirect("/devices")
         elif parsed.path == "/chime/save":
             self.chime_save(form)
+        elif parsed.path == "/gateway/save":
+            self.gateway_save(form)
         elif parsed.path == "/chime/test":
             self.chime_test(form)
         elif parsed.path == "/siren/test":
@@ -1103,7 +1105,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 status_html = f'<p class="err">Connection failed: {html.escape(str(e))}</p>'
         body = PAGE_HEAD + f"""
-<nav><a href="/" class="active">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
+<nav><a href="/" class="active">Settings</a><a href="/devices">SuperLink</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
 <h1>SuperBridge &rarr; Home Assistant</h1>
 <h2>Connection</h2>
 {status_html}
@@ -1127,7 +1129,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             states = fetch_ha_states(cfg)
         except Exception as e:
-            self._send(PAGE_HEAD + '<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>' + f'<p class="err">Could not fetch entities: {html.escape(str(e))}</p>' + PAGE_FOOT)
+            self._send(PAGE_HEAD + '<nav><a href="/">Settings</a><a href="/devices">SuperLink</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>' + f'<p class="err">Could not fetch entities: {html.escape(str(e))}</p>' + PAGE_FOOT)
             return
 
         devices = load_devices()
@@ -1170,10 +1172,10 @@ class Handler(BaseHTTPRequestHandler):
             domain_opts.append(f'<option value="{d}" {sel}>{d}</option>')
 
         body = PAGE_HEAD + f"""
-<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>
+<nav><a href="/">Settings</a><a href="/devices">SuperLink</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>
 <h1>All SuperLink-mappable entities</h1>
 <p class="counts">{total_seen} of {len(states)} entities can fill some SuperLink role; the rest (almanac, backup, voltage/energy
-sensors, etc.) are hidden. This is a reference list - go to <a href="/devices">Devices</a> to actually assign entities to a
+sensors, etc.) are hidden. This is a reference list - go to <a href="/devices">SuperLink</a> to actually assign entities to a
 device; each device's own "Desired entity not shown here" search covers this same list, filtered to its type/role.</p>
 <form method="get" action="/entities" class="ent-tools">
   <select name="domain" onchange="this.form.submit()">{''.join(domain_opts)}</select>
@@ -1189,8 +1191,15 @@ device; each device's own "Desired entity not shown here" search covers this sam
 """ + ENTITY_FILTER_JS + PAGE_FOOT
         self._send(body)
 
-    def page_devices(self):
+    def page_devices(self, query):
         devices = load_devices()
+        gw_saved = '<p class="ok">Saved.</p>' if query.get("gateway_saved") else ""
+        gateway_form = f"""{gw_saved}<form method="post" action="/gateway/save" class="card">
+  <label class="inline"><input type="checkbox" name="enabled" value="1"{" checked" if sb_config.gateway_enabled() else ""}>
+    Enabled (advertise the USL Gateway to Protect)</label>
+  <span class="hint">When off, the gateway and every device below go offline in Protect.</span>
+  <p><button class="btn" type="submit">Save</button></p>
+</form>"""
         type_opts = "".join(f'<option value="{code}">{html.escape(t["label"])}</option>' for code, t in SUPERLINK_TEMPLATES.items())
         cards = []
         for d in devices:
@@ -1382,8 +1391,9 @@ document.addEventListener('DOMContentLoaded', function(){
 </script>"""
 
         body = PAGE_HEAD + f"""
-<nav><a href="/">Settings</a><a href="/devices" class="active">Devices</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
+<nav><a href="/">Settings</a><a href="/devices" class="active">SuperLink</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
 <h1>Virtual SuperLink devices</h1>
+{gateway_form}
 <p>Create a device, name it, and pick its type - candidate HA entities for each role slot are ranked by how well
 they match the device's name. If the right entity isn't ranked near the top, check "Desired entity not shown here"
 to search the full list of entities that could fill that role.</p>
@@ -1411,6 +1421,18 @@ to search the full list of entities that could fill that role.</p>
 {script}
 """ + PAGE_FOOT
         self._send(body)
+
+    # --- virtual USL gateway ---
+
+    def gateway_save(self, form):
+        enabled = form.get("enabled") == "1"
+        changed = enabled != sb_config.gateway_enabled()
+        _save_json(sb_config.GATEWAY_CONFIG_FILE, {"enabled": enabled})
+        # The container's launcher watches the file itself; systemd needs the
+        # units restarted so their ExecCondition is evaluated again.
+        if changed and not sb_config.RUN_DIR:
+            sb_config.restart_services(*sb_config.GATEWAY_SERVICES)
+        self.redirect("/devices?gateway_saved=1")
 
     # --- virtual chime ---
 
@@ -1526,7 +1548,7 @@ to search the full list of entities that could fill that role.</p>
                    if state.get("fw_updated_at") else "")
         saved = '<p class="ok">Saved.</p>' if query.get("saved") else ""
         body = PAGE_HEAD + f"""
-<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
+<nav><a href="/">Settings</a><a href="/devices">SuperLink</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
 <h1>{html.escape(name) if name else "Virtual chime"} {status}</h1>
 <p>Presents a UniFi <b>Smart PoE Chime</b> to Protect. Adopt it in Protect, pair it with a doorbell,
 and pick the doorbell's ringtone there. Protect copies its ringtones (the built-in ones and any you upload)

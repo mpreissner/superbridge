@@ -185,7 +185,7 @@ def announcer(sock):
     port, learned_at, told, sent = None, 0.0, False, 0
     while True:
         pending = []
-        if not is_adopted():
+        if sb_config.gateway_enabled() and not is_adopted():
             pending.append(("gateway", build_response))
         if chime_enabled() and not chime_adopted():
             pending.append(("chime", build_chime_response))
@@ -230,7 +230,7 @@ def main():
     while True:
         data, addr = sock.recvfrom(2048)
         replies = []
-        cmd = parse_query(data, MAC)
+        cmd = parse_query(data, MAC) if sb_config.gateway_enabled() else None
         if cmd is not None:
             replies.append(("gateway", build_response(cmd)))
         if chime_enabled():

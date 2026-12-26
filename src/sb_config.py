@@ -79,6 +79,24 @@ def env(name, default=None):
     return value
 
 
+# The virtual USL Gateway (https, ws-listener, lora, ws and its discovery
+# replies) can be switched off on the admin SuperLink page, which writes
+# gateway.json. Enabled when the file is missing.
+GATEWAY_CONFIG_FILE = data_path("gateway.json")
+GATEWAY_SERVICES = ("https", "ws-listener", "lora", "ws")
+
+
+def gateway_enabled():
+    try:
+        with open(GATEWAY_CONFIG_FILE) as f:
+            value = json.load(f).get("enabled")
+        if isinstance(value, bool):
+            return value
+    except (OSError, ValueError, AttributeError):
+        pass
+    return True
+
+
 def identity(prefix):
     """(device_id, guid) for one service. <PREFIX>_DEVICE_ID / <PREFIX>_GUID
     override the shared DEVICE_ID / GUID; legacy installs set the overrides to
@@ -177,3 +195,11 @@ def nvr_ssh(command, timeout=20):
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
+
+
+if __name__ == "__main__":
+    # systemd ExecCondition for the gateway units: exit 1 skips the unit.
+    import sys
+    if sys.argv[1:] == ["gateway-enabled"]:
+        sys.exit(0 if gateway_enabled() else 1)
+    sys.exit(f"usage: {sys.argv[0]} gateway-enabled")

@@ -6,6 +6,8 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=/etc/superbridge/superbridge.env
 Type=simple
+# Skipped (inactive, not failed) while the gateway is disabled in the admin UI.
+ExecCondition=/usr/bin/python3 /opt/superbridge/sb_config.py gateway-enabled
 ExecStart=/usr/bin/python3 /opt/superbridge/https_responder.py 443
 Restart=always
 RestartSec=2

@@ -23,6 +23,11 @@ firmware.
 Map entities to devices in the admin UI (`http://<container>:8099`), then adopt
 the devices in Protect.
 
+**Chime only:** untick *Enabled* on the admin SuperLink page and only the
+chime is offered to Protect. The gateway's services (`https`, `ws-listener`,
+`lora`, `ws`) then don't run, and ports 443, 8097, 8381, 8571 and 8572
+aren't needed.
+
 - [Protocol notes](docs/protocol.md)
 - [Gateway capture runbook](docs/runbooks/gateway-capture.md): run it **before** plugging in a new gateway
 - `tools/discovery_probe.py`: UniFi discovery probe (Python standard library only)
