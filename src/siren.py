@@ -1,0 +1,456 @@
+"""Virtual USL Siren playback, run inside lora_gateway.
+
+Protect sounds a siren with one PROPERTY_SET (service.js loraSirenPlay):
+ALARM_SOUND_CONFIG carries an RTTTL melody, ALARM_SOUND_CONTROL {enabled,
+volume, duration ms}, and ALARM_LIGHT_CONFIG / ALARM_LIGHT_CONTROL do the same
+for the light. loraSirenStop sends both controls disabled. lora_gateway hands
+every applied siren PROPERTY_SET to handle_set().
+
+Sound: the RTTTL is rendered to a WAV by our own synthesizer (no Ubiquiti
+audio is shipped or copied), served over plain HTTP on SIREN_AUDIO_PORT, and
+played on the device's mapped HA media players at Protect's volume, again and
+again until the deadline. A renewal ("until stopped" re-sends every 300 s)
+only moves the deadline. The optional HA siren entity is turned on for the
+same span, the optional light while LIGHT_CONTROL is on.
+"""
+
+import array
+import hashlib
+import http.server
+import json
+import math
+import os
+import re
+import struct
+import threading
+import time
+import urllib.request
+import wave
+
+import ha_link
+import sb_config
+
+BASE = "/opt/superbridge"
+HA_CONFIG_FILE = f"{BASE}/ha_config.json"
+AUDIO_DIR = f"{BASE}/siren_audio"
+SIREN_AUDIO_PORT = 8097  # plain HTTP: HA media players fetch the tone here
+GATEWAY_IP = sb_config.env("GATEWAY_IP")
+
+PROP_ALARM_SOUND_CONTROL = 36
+PROP_ALARM_SOUND_CONFIG = 37
+PROP_ALARM_LIGHT_CONTROL = 38
+PROP_ALARM_LIGHT_CONFIG = 39
+SOUND_PATTERN_RTTTL = 1
+
+SAMPLE_RATE = 22050
+CLIP_MAX_SECONDS = 30
+MIN_CLIP_SECONDS = 1
+TICK_SECONDS = 0.5
+MAX_AUDIO_FILES = 20
+# Our own fallback when Protect sent no usable melody: a slow hi-lo.
+FALLBACK_RTTTL = ":d=4,o=6,b=100:a,e,a,e"
+
+_log = print
+
+
+# --- RTTTL -------------------------------------------------------------------
+
+_NOTE_INDEX = {"c": 0, "c#": 1, "d": 2, "d#": 3, "e": 4, "f": 5, "f#": 6,
+               "g": 7, "g#": 8, "a": 9, "a#": 10, "b": 11}
+_NOTE_RE = re.compile(r"^(\d{1,2})?([a-gp])(#?)(\.?)([4-8]?)(\.?)$")
+
+
+def parse_rtttl(text):
+    """[(frequency Hz or 0 for a rest, seconds)], or [] when unusable."""
+    try:
+        _, defaults, body = str(text).split(":", 2)
+    except ValueError:
+        return []
+    d, o, b = 4, 6, 63
+    for part in defaults.split(","):
+        key, _, val = part.strip().lower().partition("=")
+        if val.isdigit():
+            if key == "d":
+                d = int(val)
+            elif key == "o":
+                o = int(val)
+            elif key == "b":
+                b = int(val)
+    if d not in (1, 2, 4, 8, 16, 32, 64) or not 4 <= o <= 8 or not 1 <= b <= 2000:
+        return []
+    whole = 4 * 60 / b
+    notes = []
+    for tok in body.lower().replace(" ", "").split(",")[:256]:
+        m = _NOTE_RE.match(tok)
+        if not m:
+            return []
+        dur = int(m.group(1)) if m.group(1) else d
+        if dur not in (1, 2, 4, 8, 16, 32, 64):
+            return []
+        secs = whole / dur * (1.5 if m.group(4) or m.group(6) else 1)
+        if m.group(2) == "p":
+            notes.append((0.0, secs))
+            continue
+        octave = int(m.group(5)) if m.group(5) else o
+        idx = _NOTE_INDEX.get(m.group(2) + m.group(3))
+        if idx is None:  # e# / b#
+            return []
+        notes.append((440.0 * 2 ** ((idx - 9) / 12 + (octave - 4)), secs))
+    if sum(s for _, s in notes) < 0.02:
+        return []
+    return notes
+
+
+def render_wav(notes, seconds, path):
+    """Loop the melody for `seconds` into a mono 16-bit WAV at path.
+    Phase-continuous so fast warbles don't click; a touch of 3rd harmonic
+    gives it a piezo edge."""
+    total = int(seconds * SAMPLE_RATE)
+    samples = array.array("h")
+    phase, n, i = 0.0, 0, 0
+    two_pi = 2 * math.pi
+    amp = 0.55 * 32767
+    while n < total:
+        freq, secs = notes[i % len(notes)]
+        i += 1
+        count = min(max(1, int(secs * SAMPLE_RATE)), total - n)
+        if freq <= 0:
+            samples.extend([0] * count)
+        else:
+            step = two_pi * freq / SAMPLE_RATE
+            for _ in range(count):
+                samples.append(int(amp * (math.sin(phase) + 0.3 * math.sin(3 * phase)) / 1.3))
+                phase += step
+            phase %= two_pi
+        n += count
+    if samples.itemsize == 2 and struct.pack("=h", 1) != struct.pack("<h", 1):
+        samples.byteswap()
+    tmp = path + ".tmp"
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(SAMPLE_RATE)
+        w.writeframes(samples.tobytes())
+    os.replace(tmp, path)
+
+
+def clip_for(rtttl, seconds):
+    """(file name, seconds) of a clip of the melody, rendered once."""
+    notes = parse_rtttl(rtttl) if rtttl else []
+    if not notes:
+        if rtttl:
+            _log(f"  siren: unusable RTTTL {rtttl!r}, playing the fallback tone")
+        rtttl, notes = FALLBACK_RTTTL, parse_rtttl(FALLBACK_RTTTL)
+    seconds = max(MIN_CLIP_SECONDS, min(CLIP_MAX_SECONDS, int(math.ceil(seconds))))
+    name = hashlib.sha1(f"{rtttl}|{seconds}".encode()).hexdigest()[:16] + ".wav"
+    os.makedirs(AUDIO_DIR, exist_ok=True)
+    path = os.path.join(AUDIO_DIR, name)
+    if not os.path.exists(path):
+        _prune_audio()
+        render_wav(notes, seconds, path)
+    return name, seconds
+
+
+def _prune_audio():
+    try:
+        files = sorted((os.path.join(AUDIO_DIR, f) for f in os.listdir(AUDIO_DIR)),
+                       key=os.path.getmtime)
+    except OSError:
+        return
+    for f in files[:-MAX_AUDIO_FILES]:
+        try:
+            os.remove(f)
+        except OSError:
+            pass
+
+
+def clip_url(name):
+    return f"http://{GATEWAY_IP}:{SIREN_AUDIO_PORT}/siren/{name}"
+
+
+# --- Property values ---------------------------------------------------------
+
+def decode_sound_control(value):
+    """(enabled, volume 0-100, duration seconds)."""
+    if len(value) != 6:
+        return False, 0, 0
+    flags, volume, ms = struct.unpack(">BBI", value)
+    return bool(flags & 1), min(volume, 100), ms / 1000
+
+
+def decode_light_control(value):
+    """(enabled, duration seconds)."""
+    if len(value) != 5:
+        return False, 0
+    flags, ms = struct.unpack(">BI", value)
+    return bool(flags & 1), ms / 1000
+
+
+def decode_sound_config(value):
+    """The RTTTL text, or None."""
+    if len(value) > 1 and value[0] == SOUND_PATTERN_RTTTL:
+        return value[1:].decode("ascii", "replace")
+    return None
+
+
+# --- Home Assistant ----------------------------------------------------------
+
+def _ha(method, path, payload=None):
+    with open(HA_CONFIG_FILE) as f:
+        cfg = json.load(f)
+    if not cfg.get("base_url") or not cfg.get("token"):
+        raise RuntimeError("HA is not configured (ha_config.json)")
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(
+        cfg["base_url"].rstrip("/") + path, data=data, method=method,
+        headers={"Authorization": "Bearer " + cfg["token"],
+                 "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        body = r.read()
+    return json.loads(body) if body else None
+
+
+def _call(domain, service, data, what):
+    try:
+        _ha("POST", f"/api/services/{domain}/{service}", data)
+        return True
+    except Exception as e:  # noqa: BLE001 - one failure must not stop the alarm
+        _log(f"  siren: {what} failed: {e!r}")
+        return False
+
+
+def _state(entity_id):
+    try:
+        return _ha("GET", f"/api/states/{entity_id}") or {}
+    except Exception as e:  # noqa: BLE001
+        _log(f"  siren: HA state {entity_id} failed: {e!r}")
+        return {}
+
+
+def split_entities(value):
+    return [e.strip() for e in str(value or "").split(",")
+            if e.strip() and not e.strip().startswith("__")]
+
+
+# --- Per-device controller ---------------------------------------------------
+
+_lock = threading.Lock()
+_active = {}  # mac -> _Siren
+
+
+class _Siren:
+    """Runs one device's alarm until its sound and light deadlines pass."""
+
+    def __init__(self, mac, roles):
+        self.mac = mac
+        self.set_roles(roles)
+        self.sound_until = self.light_until = 0.0
+        self.volume, self.rtttl = 100, None
+        self.sounding = self.lit = False
+        self.restore, self.light_was_on = {}, False
+        self.clip_secs, self.played_at, self.seen_playing = 0, 0.0, False
+
+    def set_roles(self, roles):
+        roles = roles or {}
+        self.players = split_entities(roles.get("primary"))
+        self.siren_entity = (split_entities(roles.get("siren")) or [None])[0]
+        self.light_entity = (split_entities(roles.get("light")) or [None])[0]
+
+    def run(self):
+        try:
+            while True:
+                if not _still_present(self.mac):
+                    with _lock:
+                        if self.sound_until or self.light_until:
+                            _log(f"  siren {self.mac}: unpublished, silencing")
+                        self.sound_until = self.light_until = 0.0
+                with _lock:
+                    now = time.time()
+                    want_sound = self.sound_until > now
+                    want_light = self.light_until > now
+                    if not (want_sound or want_light or self.sounding or self.lit):
+                        _active.pop(self.mac, None)
+                        return
+                    remaining = self.sound_until - now
+                    volume, rtttl = self.volume, self.rtttl
+                if want_sound and not self.sounding:
+                    self._begin_sound(volume)
+                if want_sound and self.players and remaining >= MIN_CLIP_SECONDS and self._clip_done():
+                    self._play(rtttl, remaining)
+                if not want_sound and self.sounding:
+                    self._end_sound()
+                if want_light and not self.lit:
+                    self._begin_light()
+                if not want_light and self.lit:
+                    self._end_light()
+                time.sleep(TICK_SECONDS)
+        except Exception as e:  # noqa: BLE001
+            _log(f"  siren {self.mac}: controller failed: {e!r}")
+            with _lock:
+                _active.pop(self.mac, None)
+
+    def _begin_sound(self, volume):
+        self.sounding, self.played_at, self.seen_playing = True, 0.0, False
+        _log(f"  siren {self.mac}: sounding at volume {volume} on "
+             f"{', '.join(self.players) or '(no speakers)'}"
+             + (f" + {self.siren_entity}" if self.siren_entity else ""))
+        self.restore = {}
+        for p in self.players:
+            level = (_state(p).get("attributes") or {}).get("volume_level")
+            if level is not None:
+                self.restore[p] = level
+        if self.players:
+            _call("media_player", "volume_set",
+                  {"entity_id": self.players, "volume_level": volume / 100}, "volume_set")
+        if self.siren_entity:
+            _call("siren", "turn_on", {"entity_id": self.siren_entity}, "siren.turn_on")
+
+    def _clip_done(self):
+        if not self.played_at:
+            return True
+        playing = any(_state(p).get("state") in ("playing", "buffering") for p in self.players)
+        if playing:
+            self.seen_playing = True
+            return False
+        return self.seen_playing or time.time() - self.played_at > self.clip_secs + 3
+
+    def _play(self, rtttl, remaining):
+        name, secs = clip_for(rtttl, remaining)
+        self.clip_secs, self.played_at, self.seen_playing = secs, time.time(), False
+        _log(f"  siren {self.mac}: play {secs} s clip {name}, {remaining:.0f} s left")
+        _call("media_player", "play_media",
+              {"entity_id": self.players, "media_content_id": clip_url(name),
+               "media_content_type": "music"}, "play_media")
+
+    def _end_sound(self):
+        self.sounding = False
+        _log(f"  siren {self.mac}: stopped")
+        if self.players and self.played_at:
+            _call("media_player", "media_stop", {"entity_id": self.players}, "media_stop")
+        for p, level in self.restore.items():
+            _call("media_player", "volume_set", {"entity_id": p, "volume_level": level},
+                  f"volume restore {p}")
+        self.restore, self.played_at = {}, 0.0
+        if self.siren_entity:
+            _call("siren", "turn_off", {"entity_id": self.siren_entity}, "siren.turn_off")
+
+    def _begin_light(self):
+        self.lit = True
+        if not self.light_entity:
+            return
+        self.light_was_on = _state(self.light_entity).get("state") == "on"
+        domain = self.light_entity.split(".", 1)[0]
+        _log(f"  siren {self.mac}: light {self.light_entity} on"
+             + (" (was already on)" if self.light_was_on else ""))
+        _call(domain, "turn_on", {"entity_id": self.light_entity}, f"{domain}.turn_on")
+
+    def _end_light(self):
+        self.lit = False
+        if not self.light_entity or self.light_was_on:
+            return
+        domain = self.light_entity.split(".", 1)[0]
+        _log(f"  siren {self.mac}: light {self.light_entity} off")
+        _call(domain, "turn_off", {"entity_id": self.light_entity}, f"{domain}.turn_off")
+
+
+def _still_present(mac):
+    try:
+        return (ha_link.linked_device(mac) is not None
+                or any(t["mac"] == mac for t in ha_link.test_sensors()))
+    except Exception:  # noqa: BLE001 - a bad read must not silence an alarm
+        return True
+
+
+def handle_set(mac, roles, props, stored):
+    """Act on an applied siren PROPERTY_SET. props: [(pid, ch, value bytes)];
+    stored: the device's stored props ({"37": hex, ...}) after the SET."""
+    by_pid = {pid: value for pid, ch, value in props if ch == 0}
+    sound = by_pid.get(PROP_ALARM_SOUND_CONTROL)
+    light = by_pid.get(PROP_ALARM_LIGHT_CONTROL)
+    if sound is None and light is None:
+        return
+    cfg = by_pid.get(PROP_ALARM_SOUND_CONFIG)
+    if cfg is None and stored.get(str(PROP_ALARM_SOUND_CONFIG)):
+        cfg = bytes.fromhex(stored[str(PROP_ALARM_SOUND_CONFIG)])
+    rtttl = decode_sound_config(cfg) if cfg else None
+    with _lock:
+        now = time.time()
+        s = _active.get(mac)
+        new = s is None
+        if new:
+            s = _Siren(mac, roles)
+        else:
+            s.set_roles(roles)
+        if sound is not None:
+            on, volume, secs = decode_sound_control(sound)
+            if on and secs > 0:
+                renew = s.sound_until > now
+                s.sound_until, s.volume, s.rtttl = now + secs, volume, rtttl
+                _log(f"  siren {mac}: sound {'renewed' if renew else 'on'} for {secs:.0f} s, "
+                     f"volume {volume}, rtttl {rtttl!r}")
+            else:
+                s.sound_until = 0.0
+                _log(f"  siren {mac}: sound off")
+        if light is not None:
+            on, secs = decode_light_control(light)
+            s.light_until = now + secs if on and secs > 0 else 0.0
+        if new and (s.sound_until > now or s.light_until > now):
+            _active[mac] = s
+            threading.Thread(target=s.run, daemon=True).start()
+
+
+def stop(mac):
+    """Silence a device (unpublished, unadopted)."""
+    with _lock:
+        s = _active.get(mac)
+        if s:
+            s.sound_until = s.light_until = 0.0
+
+
+# --- Audio server ------------------------------------------------------------
+
+class _AudioHandler(http.server.BaseHTTPRequestHandler):
+    def _send(self, head):
+        path = self.path.split("?", 1)[0]
+        name = path.rsplit("/", 1)[-1]
+        ok = (path.startswith("/siren/") and re.fullmatch(r"[0-9a-f]{16}\.wav", name)
+              and os.path.exists(os.path.join(AUDIO_DIR, name)))
+        if not ok:
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        with open(os.path.join(AUDIO_DIR, name), "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", "audio/wav")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        if not head:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._send(False)
+
+    def do_HEAD(self):
+        self._send(True)
+
+    def log_message(self, fmt, *args):
+        pass
+
+
+def start(log):
+    """Serve siren audio. Called once from lora_gateway.main()."""
+    global _log
+    _log = log
+
+    def serve():
+        try:
+            httpd = http.server.ThreadingHTTPServer(("0.0.0.0", SIREN_AUDIO_PORT), _AudioHandler)
+        except OSError as e:
+            _log(f"  siren: audio server not started on :{SIREN_AUDIO_PORT}: {e!r}")
+            return
+        _log(f"siren audio served on http://{GATEWAY_IP}:{SIREN_AUDIO_PORT}/siren/")
+        httpd.serve_forever()
+
+    threading.Thread(target=serve, daemon=True).start()

@@ -164,10 +164,18 @@ SUPERLINK_TEMPLATES = {
         },
     },
     "siren": {
-        "label": "Siren (via smart speaker)",
+        # Protect sounds a USL Siren; SuperBridge plays a tone synthesized from
+        # Protect's melody on the speakers, and drives the optional HA siren
+        # and strobe light (siren.py).
+        "label": "Siren (speakers / HA siren)",
+        "require_any": ("primary", "siren"),
         "roles": {
-            "primary": {"label": "Playback device", "required": True,
+            "primary": {"label": "Speakers", "required": False, "multi": True,
                         "match": [("media_player", None)]},
+            "siren": {"label": "HA siren", "required": False,
+                      "match": [("siren", None)]},
+            "light": {"label": "Strobe light", "required": False,
+                      "match": [("light", None), ("switch", None)]},
         },
     },
 }
@@ -277,11 +285,18 @@ def rank_candidates(pool, name):
     return [s for _, s in scored], True
 
 
+def split_role(value):
+    """Entities in a role value: one entity id, or a comma list for a
+    multi role. SYNTHETIC is not an entity."""
+    return [e for e in (p.strip() for p in str(value or "").split(","))
+            if e and e != SYNTHETIC]
+
+
 def build_in_use(devices):
     in_use = {}
     for d in devices:
-        for role_key, entity_id in d["roles"].items():
-            if entity_id and entity_id != SYNTHETIC:
+        for role_key, value in d["roles"].items():
+            for entity_id in split_role(value):
                 in_use.setdefault(entity_id, []).append(f"{d['name']} / {role_key}")
     return in_use
 
@@ -344,6 +359,8 @@ def roles_from_form(superlink_type, form):
     roles = {}
     for role_key, role in SUPERLINK_TEMPLATES[superlink_type]["roles"].items():
         val = form.get(f"role_{role_key}", "").strip()
+        if role.get("multi"):
+            val = ",".join(dict.fromkeys(split_role(val)))
         if not val and role.get("synthesizable"):
             val = SYNTHETIC
         roles[role_key] = val or None
@@ -417,6 +434,14 @@ dialog p{margin:.7rem 0 .3rem;font-size:.85rem;color:var(--text-soft)}
 label.inline{display:flex;align-items:center;gap:.4rem;font-size:.78rem;color:var(--text-soft);margin-top:.3rem}
 
 .card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);padding:1.2rem 1.4rem;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+details.multi{position:relative;max-width:480px}
+details.multi summary{list-style:none;cursor:pointer;padding:.5rem .65rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:.9rem}
+details.multi summary::-webkit-details-marker{display:none}
+details.multi summary::after{content:"\\25BE";float:right;color:var(--text-faint)}
+details.multi[open] summary{border-color:var(--accent)}
+details.multi .menu{position:absolute;z-index:10;left:0;right:0;margin-top:.25rem;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 18px rgba(16,24,40,.12);padding:.3rem 0}
+details.multi label.opt{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}
+details.multi label.opt:hover{background:var(--accent-soft)}
 </style></head><body>
 """
 PAGE_FOOT = "</body></html>"
@@ -450,6 +475,45 @@ function populateSelect(selectEl, data, currentValue){
     extra.selected = true;
     selectEl.insertBefore(extra, selectEl.firstChild.nextSibling);
   }
+}
+
+// Multi roles (e.g. a siren's speakers) are a checkbox dropdown
+// (<details class="multi">) whose value is the checked entities, comma-joined.
+function escAttr(t){ return String(t).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
+function multiValue(el){
+  return Array.prototype.map.call(el.querySelectorAll('input:checked'), function(i){ return i.value; }).join(',');
+}
+function multiSummary(el){
+  var on = Array.prototype.map.call(el.querySelectorAll('input:checked'), function(i){ return i.dataset.label; });
+  el.querySelector('summary').textContent = !on.length ? '(none)'
+    : (on.length <= 2 ? on.join(', ') : on.length + ' selected');
+}
+function populateMulti(el, data, currentCsv){
+  var chosen = (currentCsv || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
+  var seen = {};
+  var rows = data.candidates.map(function(c){
+    seen[c.entity_id] = true;
+    var used = c.in_use && c.in_use.length ? ' [in use: ' + c.in_use.join(', ') + ']' : '';
+    return {id: c.entity_id, short: c.friendly_name, text: c.friendly_name + ' (' + c.entity_id + ') = ' + c.state + used};
+  });
+  chosen.forEach(function(id){
+    if (!seen[id]) rows.unshift({id: id, short: id, text: id + ' (current - not in these matches)'});
+  });
+  var menu = el.querySelector('.menu');
+  menu.innerHTML = rows.map(function(r){
+    var on = chosen.indexOf(r.id) >= 0 ? ' checked' : '';
+    return '<label class="opt"><input type="checkbox" value="' + escAttr(r.id) + '" data-label="' + escAttr(r.short) + '"' + on + '> ' + escAttr(r.text) + '</label>';
+  }).join('') || '<span class="hint">No candidates.</span>';
+  multiSummary(el);
+  if (!el.dataset.wired){
+    el.dataset.wired = '1';
+    el.addEventListener('change', function(){ multiSummary(el); });
+    document.addEventListener('click', function(e){ if (el.open && !el.contains(e.target)) el.open = false; });
+  }
+}
+function roleValue(el){ return el.tagName === 'DETAILS' ? multiValue(el) : el.value; }
+function fillRole(el, data, current){
+  if (el.tagName === 'DETAILS') populateMulti(el, data, current); else populateSelect(el, data, current);
 }
 </script>
 """
@@ -544,7 +608,8 @@ class Handler(BaseHTTPRequestHandler):
         if not tmpl:
             self._send_json({"roles": [], "label": ""})
             return
-        roles = [{"key": k, "label": r["label"], "required": r["required"]} for k, r in tmpl["roles"].items()]
+        roles = [{"key": k, "label": r["label"], "required": r["required"],
+                  "multi": bool(r.get("multi"))} for k, r in tmpl["roles"].items()]
         self._send_json({"roles": roles, "label": tmpl["label"], "note": require_any_note(st)})
 
     def api_candidates(self, query):
@@ -713,10 +778,17 @@ device; each device's own "Desired entity not shown here" search covers this sam
                 note = ""
                 if entity_id == SYNTHETIC:
                     note = ' <span class="pill draft">synthetic</span>'
+                attrs = (f'id="sel-{widget_id}" data-role="{role_key}" data-device="{d["id"]}" '
+                         f'data-current="{html.escape(entity_id or "")}" data-type="{d["superlink_type"]}"')
+                if role.get("multi"):
+                    widget = (f'<details class="multi" {attrs}><summary>Loading...</summary>'
+                              f'<div class="menu"></div></details>')
+                else:
+                    widget = f'<select {attrs}></select>'
                 role_rows.append(f"""<div class="role-row">
   <div class="role-label">{html.escape(role["label"])}{req}</div>
   <div class="role-body">
-    <select id="sel-{widget_id}" data-role="{role_key}" data-device="{d['id']}" data-current="{html.escape(entity_id or '')}" data-type="{d['superlink_type']}"></select>{note}
+    {widget}{note}
     <label class="inline"><input type="checkbox" id="wide-{widget_id}" onchange="reloadCardRole('{widget_id}','{d["id"]}','{role_key}','{d["superlink_type"]}')"> Desired entity not shown here - search all entities</label>
     <div class="hint" id="hint-{widget_id}"></div>
   </div>
@@ -752,9 +824,9 @@ function reloadCardRole(widgetId, deviceId, role, type){
   var name = document.getElementById('card-' + deviceId).dataset.name;
   var all = document.getElementById('wide-' + widgetId).checked;
   var sel = document.getElementById('sel-' + widgetId);
-  var current = sel.value || sel.dataset.current || null;
+  var current = roleValue(sel) || sel.dataset.current || null;
   fetchCandidates(type, role, name, all, function(data){
-    populateSelect(sel, data, current);
+    fillRole(sel, data, current);
     var hint = document.getElementById('hint-' + widgetId);
     if (!data.filtered && !all) {
       hint.textContent = data.total_available + ' candidate(s) for this role (no name match - showing all).';
@@ -767,9 +839,9 @@ function reloadCardRole(widgetId, deviceId, role, type){
 }
 function saveDevice(deviceId){
   var card = document.getElementById('card-' + deviceId);
-  var selects = card.querySelectorAll('select[id^="sel-' + deviceId + '__"]');
+  var selects = card.querySelectorAll('[id^="sel-' + deviceId + '__"]');
   var params = {device_id: deviceId, published: document.getElementById('pub-' + deviceId).checked ? '1' : '0'};
-  selects.forEach(function(sel){ params['role_' + sel.dataset.role] = sel.value; });
+  selects.forEach(function(sel){ params['role_' + sel.dataset.role] = roleValue(sel); });
   var msg = document.getElementById('savemsg-' + deviceId);
   msg.textContent = 'Saving...';
   fetch('/devices/update_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
@@ -798,7 +870,8 @@ function onTypeChange(){
       return '<div class="role-row">'
         + '<div class="role-label">' + r.label + req + '</div>'
         + '<div class="role-body">'
-        + '<select id="cd-role-' + r.key + '"></select>'
+        + (r.multi ? '<details class="multi" id="cd-role-' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>'
+                   : '<select id="cd-role-' + r.key + '"></select>')
         + '<label class="inline"><input type="checkbox" id="cd-wide-' + r.key + '" onchange="reloadCreateCandidates(\\'' + r.key + '\\')"> Desired entity not shown here - search all entities</label>'
         + '<div class="hint" id="cd-hint-' + r.key + '"></div>'
         + '</div></div>';
@@ -814,9 +887,9 @@ function reloadCreateCandidates(roleKey){
   var name = document.getElementById('cd-name').value;
   var all = document.getElementById('cd-wide-' + roleKey).checked;
   var sel = document.getElementById('cd-role-' + roleKey);
-  var current = sel.value;
+  var current = roleValue(sel);
   fetchCandidates(type, roleKey, name, all, function(data){
-    populateSelect(sel, data, current);
+    fillRole(sel, data, current);
     var hint = document.getElementById('cd-hint-' + roleKey);
     if (!data.filtered && !all) {
       hint.textContent = data.total_available + ' candidate(s) for this role (no name match yet - showing all).';
@@ -832,7 +905,7 @@ function submitCreateDevice(){
   if (!type){ alert('Choose a SuperLink type first.'); return; }
   var params = {name: document.getElementById('cd-name').value, superlink_type: type,
                  published: document.getElementById('cd-published').checked ? '1' : '0'};
-  createRoles.forEach(function(r){ params['role_' + r.key] = document.getElementById('cd-role-' + r.key).value; });
+  createRoles.forEach(function(r){ params['role_' + r.key] = roleValue(document.getElementById('cd-role-' + r.key)); });
   fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
     .then(function(r){ return r.json(); })
     .then(function(res){
@@ -847,13 +920,13 @@ document.addEventListener('DOMContentLoaded', function(){
     clearTimeout(nameDebounce);
     nameDebounce = setTimeout(onNameInput, 300);
   });
-  document.querySelectorAll('select[id^="sel-"]').forEach(function(sel){
+  document.querySelectorAll('select[id^="sel-"], details[id^="sel-"]').forEach(function(sel){
     var widgetId = sel.id.slice(4);
     var deviceId = sel.dataset.device, role = sel.dataset.role, type = sel.dataset.type;
     var current = sel.dataset.current || null;
     var name = document.getElementById('card-' + deviceId).dataset.name;
     fetchCandidates(type, role, name, false, function(data){
-      populateSelect(sel, data, current);
+      fillRole(sel, data, current);
     });
   });
 });
@@ -970,16 +1043,6 @@ one on the speakers below. Removing the chime in Protect factory-resets it, and 
 <p class="hint">Firmware {fw}{fw_note}. Protect's firmware updates are simulated: the version is named
 by the image md5 from the firmware catalogue, then the chime reconnects reporting it.</p>
 {err}{saved}
-<style>
-details.multi{{position:relative;max-width:480px}}
-details.multi summary{{list-style:none;cursor:pointer;padding:.5rem .65rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:.9rem}}
-details.multi summary::-webkit-details-marker{{display:none}}
-details.multi summary::after{{content:"\\25BE";float:right;color:var(--text-faint)}}
-details.multi[open] summary{{border-color:var(--accent)}}
-details.multi .menu{{position:absolute;z-index:10;left:0;right:0;margin-top:.25rem;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 18px rgba(16,24,40,.12);padding:.3rem 0}}
-details.multi label.opt{{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}}
-details.multi label.opt:hover{{background:var(--accent-soft)}}
-</style>
 <form method="post" action="/chime/save" class="card">
   <label for="chime-name"><b>Name</b></label>
   <input type="text" id="chime-name" name="name" maxlength="{CHIME_NAME_MAX}" value="{html.escape(name)}"

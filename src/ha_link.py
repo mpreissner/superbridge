@@ -3,7 +3,7 @@ UI) to the virtual LoRa sensors lora_gateway presents to Protect.
 
 Each published device becomes one USL sensor of its type (door_window ->
 USL Entry, motion -> USL Motion, water_leak -> USL Environmental, smoke_co ->
-USL Smoke) whose MAC is derived from the device id, and whose state follows
+USL Smoke, siren -> USL Siren) whose MAC is derived from the device id, and whose state follows
 its mapped Home Assistant entities. HA is polled over REST (no WebSocket
 library on the gateway); a changed value is written to sensor state and
 pushed to Protect as an unsolicited PROPERTY_REPORT.
@@ -30,6 +30,7 @@ LINKED_TYPES = {
     "motion": 44707,       # USL-Motion-US
     "water_leak": 44690,   # USL-Environmental-US (leak is its LEAK_DETECTED)
     "smoke_co": 44694,     # USL-Smoke-US (smoke + CO alarms)
+    "siren": 44698,        # USL-Siren-US (played on HA speakers, siren.py)
 }
 
 # Test sensors: advertised like published devices but backed by no HA
@@ -98,6 +99,7 @@ DEFINING_ROLES = {
     44707: ("primary",),                                   # motion
     44694: ("primary", "co"),                              # smoke, CO
     44690: ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
+    44698: ("primary", "siren"),                           # speakers, HA siren
 }
 UNAVAILABLE = (None, "unavailable", "unknown")
 # Garage door cover state -> contact open. A moving door is not secure.
@@ -207,6 +209,24 @@ def read_device_state(cfg, device):
         s, _ = r.fetch("button", e)
         if s is not None:
             fields["button_state"] = s
+    if sysid == 44698:
+        # Siren: no state, only availability. Speakers are a comma list; the
+        # role is down only when every speaker is.
+        players = [p.strip() for p in (roles.get("primary") or "").split(",")
+                   if p.strip() and not p.strip().startswith("__")]
+        if players:
+            up = 0
+            for p in players:
+                one = _Reader(cfg)
+                one.fetch("primary", p)
+                up += not one.down
+            r.mapped.add("primary")
+            if not up:
+                r.down.add("primary")
+        e = _role_entity(roles, "siren")
+        if e:
+            r.fetch("siren", e)
+        return fields, device_online(sysid, r.mapped, r.down), sorted(r.down)
     e = _role_entity(roles, "battery")
     if e:
         s, _ = r.fetch("battery", e)
