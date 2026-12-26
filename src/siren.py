@@ -50,6 +50,10 @@ FLASH_SECONDS = 3  # strobe: on/off this often while the light control runs
 MAX_AUDIO_FILES = 20
 TEST_SOUND_SECONDS = 6   # admin "Test siren sound"
 TEST_LIGHT_SECONDS = 10  # admin "Test strobe": a few on/off flashes
+# Speakers act on media_stop a little late: their volume is put back only
+# once none reports playing, plus this settle time, or after the cap.
+RESTORE_SETTLE_SECONDS = 1.5
+RESTORE_WAIT_MAX_SECONDS = 10
 COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
 # Attributes that put a colour light back the way it was, by color_mode.
 _RESTORE_COLOR_ATTR = {"color_temp": "color_temp_kelvin", "hs": "hs_color", "xy": "xy_color",
@@ -254,7 +258,9 @@ class _Siren:
         self.sound_until = self.light_until = 0.0
         self.volume, self.rtttl = 100, None
         self.sounding = self.lit = False
-        self.restore, self.light_was_on, self.light_restore = {}, False, {}
+        self.restore, self.pending_restore = {}, {}
+        self.restore_after = self.restore_by = 0.0
+        self.lamps = {}  # light entity -> {"was_on", "restore", "rgb"}
         self.light_on, self.next_flash = False, 0.0
         self.clip_secs, self.played_at, self.seen_playing = 0, 0.0, False
 
@@ -268,8 +274,8 @@ class _Siren:
                 self.max_volume[p] = max(0, min(100, int(v)))
             except (TypeError, ValueError):
                 pass
-        self.siren_entity = (split_entities(roles.get("siren")) or [None])[0]
-        self.light_entity = (split_entities(roles.get("light")) or [None])[0]
+        self.sirens = split_entities(roles.get("siren"))
+        self.lights = split_entities(roles.get("light"))
 
     def run(self):
         try:
@@ -283,7 +289,8 @@ class _Siren:
                     now = time.time()
                     want_sound = self.sound_until > now
                     want_light = self.light_until > now
-                    if not (want_sound or want_light or self.sounding or self.lit):
+                    if not (want_sound or want_light or self.sounding or self.lit
+                            or self.pending_restore):
                         _active.pop(self.mac, None)
                         return
                     remaining = self.sound_until - now
@@ -294,9 +301,11 @@ class _Siren:
                     self._play(rtttl, remaining)
                 if not want_sound and self.sounding:
                     self._end_sound()
+                if self.pending_restore and not self.sounding:
+                    self._restore_volumes()
                 if want_light and not self.lit:
                     self._begin_light()
-                elif want_light and self.light_entity and time.time() >= self.next_flash:
+                elif want_light and self.lights and time.time() >= self.next_flash:
                     self._flash()
                 if not want_light and self.lit:
                     self._end_light()
@@ -310,24 +319,27 @@ class _Siren:
         self.sounding, self.played_at, self.seen_playing = True, 0.0, False
         _log(f"  siren {self.mac}: sounding at volume {volume} on "
              f"{', '.join(self.players) or '(no speakers)'}"
-             + (f" + {self.siren_entity}" if self.siren_entity else ""))
+             + (f" + {', '.join(self.sirens)}" if self.sirens else ""))
         # Each speaker plays at its own maximum (set in the admin UI) scaled
         # by Protect's siren volume, so Protect at 100 never pushes a speaker
         # past what it was configured for. A speaker with no maximum keeps
         # its current level.
-        self.restore = {}
+        # Restarted before the last run's volumes were put back: those are
+        # still the levels from before the alarm.
+        self.restore, self.pending_restore = self.pending_restore, {}
         for p in self.players:
             cap = self.max_volume.get(p)
             if cap is None:
                 _log(f"  siren {self.mac}: {p} has no max volume set; leaving its level")
                 continue
-            level = (_state(p).get("attributes") or {}).get("volume_level")
-            if level is not None:
-                self.restore[p] = level
+            if p not in self.restore:
+                level = (_state(p).get("attributes") or {}).get("volume_level")
+                if level is not None:
+                    self.restore[p] = level
             target = round(cap * volume / 100) / 100
             _call("media_player", "volume_set", {"entity_id": p, "volume_level": target},
                   f"volume_set {p} {target:.2f}")
-        if self.siren_entity:
+        if self.sirens:
             self._switch_siren("turn_on")
 
     def _clip_done(self):
@@ -352,59 +364,86 @@ class _Siren:
         _log(f"  siren {self.mac}: stopped")
         if self.players and self.played_at:
             _call("media_player", "media_stop", {"entity_id": self.players}, "media_stop")
-        for p, level in self.restore.items():
-            _call("media_player", "volume_set", {"entity_id": p, "volume_level": level},
-                  f"volume restore {p}")
-        self.restore, self.played_at = {}, 0.0
-        if self.siren_entity:
+        now = time.time()
+        self.pending_restore, self.restore = self.restore, {}
+        self.restore_after = now + RESTORE_SETTLE_SECONDS
+        self.restore_by = now + RESTORE_WAIT_MAX_SECONDS
+        self.played_at = 0.0
+        if self.sirens:
             self._switch_siren("turn_off")
 
-    def _switch_siren(self, service):
-        # A siren entity or a switch (ring-mqtt, Konnected): call the
-        # entity's own domain.
-        domain = self.siren_entity.split(".", 1)[0]
-        _call(domain, service, {"entity_id": self.siren_entity}, f"{domain}.{service}")
+    def _restore_volumes(self):
+        now = time.time()
+        if now < self.restore_after:
+            return
+        if now < self.restore_by and any(
+                _state(p).get("state") in ("playing", "buffering") for p in self.pending_restore):
+            self.restore_after = now + RESTORE_SETTLE_SECONDS  # settle after it stops
+            return
+        for p, level in self.pending_restore.items():
+            _call("media_player", "volume_set", {"entity_id": p, "volume_level": level},
+                  f"volume restore {p}")
+        self.pending_restore = {}
 
-    def _switch_light(self, on, extra=None):
-        domain = self.light_entity.split(".", 1)[0]
+    def _switch_siren(self, service):
+        # Each a siren entity or a switch (ring-mqtt, Konnected): call
+        # every entity's own domain.
+        for e in self.sirens:
+            domain = e.split(".", 1)[0]
+            _call(domain, service, {"entity_id": e}, f"{domain}.{service} {e}")
+
+    def _switch_lights(self, on):
+        """Every strobe light on or off together (one flash phase)."""
+        for e in self.lights:
+            self._switch_lamp(e, on, None)
+        self.light_on, self.next_flash = on, time.time() + FLASH_SECONDS
+
+    def _switch_lamp(self, entity, on, extra):
+        domain = entity.split(".", 1)[0]
         service = "turn_on" if on else "turn_off"
-        data = {"entity_id": self.light_entity}
+        data = {"entity_id": entity}
         if on and domain == "light":
             if extra is not None:
                 data.update(extra)
-            elif self.light_rgb:
+            elif self.lamps.get(entity, {}).get("rgb"):
                 data["rgb_color"] = self.light_rgb
-        _call(domain, service, data, f"{domain}.{service}")
-        self.light_on, self.next_flash = on, time.time() + FLASH_SECONDS
+        _call(domain, service, data, f"{domain}.{service} {entity}")
 
     def _begin_light(self):
-        # The strobe flashes: on and off every FLASH_SECONDS until the light
-        # control ends, then the light goes back to how it was.
+        # The strobes flash together: on and off every FLASH_SECONDS until
+        # the light control ends, then each goes back to how it was.
         self.lit = True
-        if not self.light_entity:
+        if not self.lights:
             return
-        state = _state(self.light_entity)
-        self.light_was_on = state.get("state") == "on"
-        self.light_restore = (light_restore_data(state.get("attributes") or {})
-                              if self.light_was_on and self.light_rgb else {})
-        _log(f"  siren {self.mac}: flashing {self.light_entity} every {FLASH_SECONDS} s"
-             + (" (was on)" if self.light_was_on else ""))
-        self._switch_light(not self.light_was_on)
+        self.lamps = {}
+        for e in self.lights:
+            state = dict(_state(e), entity_id=e)
+            was_on = state.get("state") == "on"
+            rgb = bool(self.light_rgb) and supports_color(state)
+            self.lamps[e] = {"was_on": was_on, "rgb": rgb,
+                             "restore": light_restore_data(state.get("attributes") or {})
+                             if was_on and rgb else None}
+        on_already = [e for e in self.lights if self.lamps[e]["was_on"]]
+        _log(f"  siren {self.mac}: flashing {', '.join(self.lights)} every {FLASH_SECONDS} s"
+             + (f" (was on: {', '.join(on_already)})" if on_already else ""))
+        # Start with on, unless every light already is.
+        self._switch_lights(len(on_already) < len(self.lights)
+                            or any(l["rgb"] for l in self.lamps.values()))
 
     def _flash(self):
-        self._switch_light(not self.light_on)
+        self._switch_lights(not self.light_on)
 
     def _end_light(self):
         self.lit = False
-        if not self.light_entity:
-            return
-        _log(f"  siren {self.mac}: light {self.light_entity} back "
-             + ("on" if self.light_was_on else "off"))
-        if self.light_was_on and self.light_rgb:
-            # Flashing changed its colour: put colour and brightness back.
-            self._switch_light(True, extra=self.light_restore)
-        elif self.light_on != self.light_was_on:
-            self._switch_light(self.light_was_on)
+        for e, lamp in self.lamps.items():
+            if lamp["was_on"] and lamp["rgb"]:
+                # Flashing changed its colour: put colour and brightness back.
+                self._switch_lamp(e, True, lamp["restore"] or {})
+            elif self.light_on != lamp["was_on"]:
+                self._switch_lamp(e, lamp["was_on"], None)
+        if self.lamps:
+            _log(f"  siren {self.mac}: strobe lights back as they were")
+        self.lamps = {}
 
 
 def hex_to_rgb(value):

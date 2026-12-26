@@ -224,9 +224,18 @@ def read_device_state(cfg, device):
             r.mapped.add("primary")
             if not up:
                 r.down.add("primary")
-        e = _role_entity(roles, "siren")
-        if e:
-            r.fetch("siren", e)
+        # HA sirens likewise: down only when every one is.
+        sirens = [p.strip() for p in (roles.get("siren") or "").split(",")
+                  if p.strip() and not p.strip().startswith("__")]
+        if sirens:
+            up = 0
+            for p in sirens:
+                one = _Reader(cfg)
+                one.fetch("siren", p)
+                up += not one.down
+            r.mapped.add("siren")
+            if not up:
+                r.down.add("siren")
         return fields, device_online(sysid, r.mapped, r.down), sorted(r.down)
     e = _role_entity(roles, "battery")
     if e:

@@ -75,26 +75,34 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   moves the deadline. Playback does not restart.
 - **Stop:** SOUND_CONTROL off, the deadline passing, or the device being
   unpublished. Then `media_player.media_stop` the speakers and restore their
-  volume.
-- **HA siren role (siren / switch):** `turn_on` on start and `turn_off` on
-  stop, in the entity's own domain. Integrations differ: ZHA, Z-Wave JS,
+  volume. Speakers lag the stop, so the restore waits
+  `RESTORE_SETTLE_SECONDS` (1.5) after stop, then keeps waiting while any of
+  them still reports playing or buffering (another 1.5 s after it stops),
+  for at most `RESTORE_WAIT_MAX_SECONDS` (10). If the siren starts again
+  before the restore, the levels still pending are kept as the ones to put
+  back, so a renewal never "restores" to the alarm volume.
+- **HA siren role (siren / switch):** one or more entities, comma-joined.
+  Each gets `turn_on` on start and `turn_off` on stop, in its own domain. Integrations differ: ZHA, Z-Wave JS,
   MQTT siren and the core Ring integration (camera sirens) use the `siren`
   domain. ring-mqtt (alarm base station), Konnected and deCONZ expose the
   siren as a `switch`. It is sent without a duration because not every
   integration supports one. SuperBridge turns it off at the deadline itself.
   `alarm_control_panel` entities are deliberately not accepted, because
   triggering a panel can dispatch professional monitoring.
-- **Light role (light / switch):** any `light.*` or `switch.*` entity, which
-  covers light switches and outlets. It flashes while LIGHT_CONTROL is
-  enabled, toggling on/off every 3 s (`FLASH_SECONDS`), starting with the
-  opposite of its current state. When the control ends, it goes back to
-  how it was before the alarm (on or off).
-- **Colour strobe:** a device may store `colors` (role → `#rrggbb`). For a
-  `light.*` entity every flash on sends `rgb_color`. Brightness is left as
+- **Light role (light / switch):** one or more `light.*` or `switch.*`
+  entities, which covers light switches and outlets. They flash together
+  (one shared on/off phase) while LIGHT_CONTROL is enabled, toggling every
+  3 s (`FLASH_SECONDS`). The first phase is on, unless every light is already
+  on and none flashes a colour, in which case it is off. When the control
+  ends, each goes back to how it was before the alarm (on or off).
+- **Colour strobe:** a device may store `colors` (role → `#rrggbb`). For each
+  `light.*` entity whose `supported_color_modes` can do colour (checked per
+  light at the start), every flash on sends `rgb_color`. Other lights and
+  switches in the role just flash. Brightness is left as
   it is. If the light was on before the alarm, its colour and brightness are
   read first. At the end it is turned on again with them, using the attribute
   that matches its `color_mode` (`color_temp_kelvin`, `hs_color`,
-  `xy_color`, or `rgb(w)(w)_color`). Switches ignore the colour.
+  `xy_color`, or `rgb(w)(w)_color`).
 - **Admin test (`siren.test(kind, key, roles, volumes, colors, rtttl)`):** it
   runs in the admin process, which serves nothing. The WAV goes in the
   shared audio dir and the gateway's :8097 server serves it. The controller
@@ -120,12 +128,12 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
     is saved as `volumes_<role>` JSON; the server keeps only speakers still
     in the role and clamps values to 0–100.
   - `siren` **HA siren (siren or switch)**: siren or switch domain,
-    optional. A role `prefer` hint (domain, words) moves siren-domain
+    optional, multi-select. A role `prefer` hint (domain, words) moves siren-domain
     entities and ones named siren/alarm/bell/horn/buzzer/klaxon to the top
     of the candidate list, because the switch pool is large.
   - `light` **Strobe light (light, light switch or outlet)**: light or
-    switch domain, optional. It has a `color` flag. When the chosen entity is
-    a light whose `supported_color_modes` include hs, xy, rgb, rgbw or rgbww
+    switch domain, optional, multi-select. It has a `color` flag. When any
+    chosen entity is a light whose `supported_color_modes` include hs, xy, rgb, rgbw or rgbww
     (the candidate's `color` field), a "Flash in this colour" checkbox and a
     colour picker appear. The device is saved as `color_<role>`. The server
     keeps a valid `#rrggbb` only when the role is mapped.
@@ -139,11 +147,16 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
     for this siren (`lora_sensors.json` property 37) or the fallback.
   - The strobe gets "Test strobe".
   - The HA siren role has no button; test it from HA.
-  - The server accepts only media_player entities for sound and only the
-    first light or switch for strobe.
-- **Filters:** every role picker has a search box. Typed words match the
-  friendly name and entity id, across all candidates for the role rather
-  than just the ranked top matches. Checked entities stay listed. The All
+  - The server accepts only media_player entities for sound and only light
+    or switch entities for strobe.
+- **Pickers and filter:** every role picker is a dropdown
+  (`<details class="multi">`). Multi roles list checkboxes. Single roles
+  (`class="multi single"`) list radios plus "(none)", and picking one closes
+  the dropdown. The first line of the open menu is a filter field, focused on
+  open and cleared on close. Typed words match the friendly name and entity
+  id, across all candidates for the role rather than just the ranked top
+  matches. Checked entities stay listed. The chime page's speaker dropdown
+  has the same filter line. The All
   entities page has a client-side text filter with a row count, and its
   domain list now comes from the templates.
 - At least one of primary and siren is required (`require_any`).
@@ -155,7 +168,8 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 
 - Add `LINKED_TYPES["siren"] = 44698`. Test sensors accept it too.
 - `DEFINING_ROLES[44698] = ("primary", "siren")`. The speaker role is down
-  only when every listed speaker is unavailable, so the siren goes offline in
+  only when every listed speaker is unavailable, and the HA siren role only
+  when every listed siren is, so the siren goes offline in
   Protect only when nothing can sound.
 - The siren has no state fields to read beyond availability.
 - `ha_registry` already disables Protect's HA copy of every linked device.
@@ -183,4 +197,8 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   - Play until stopped, then stop: playback ends.
   - The admin Test siren sound / Test strobe buttons work before saving. A
     colour light flashes in the chosen colour and gets its old colour back.
-  - The filter boxes narrow the pickers and the All entities table.
+  - The filter line in each dropdown narrows the pickers; the All entities
+    filter narrows that table.
+  - Volume is restored only after the speakers finish playing.
+  - Several strobe lights flash in step; only colour lights get the colour.
+  - Several HA sirens all turn on and off.

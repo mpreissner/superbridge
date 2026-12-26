@@ -180,10 +180,10 @@ SUPERLINK_TEMPLATES = {
             # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
             # (ring-mqtt, Konnected, deCONZ). Never an alarm panel: triggering
             # one can dispatch monitoring.
-            "siren": {"label": "HA siren (siren or switch)", "required": False,
+            "siren": {"label": "HA siren (siren or switch)", "required": False, "multi": True,
                       "match": [("siren", None), ("switch", None)],
                       "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
-            "light": {"label": "Strobe light (light, light switch or outlet)", "required": False,
+            "light": {"label": "Strobe light (light, light switch or outlet)", "required": False, "multi": True,
                       "test": "strobe", "color": True,
                       "match": [("light", None), ("switch", None)]},
         },
@@ -417,11 +417,6 @@ def volumes_from_form(superlink_type, form, roles):
 TEST_LABELS = {"sound": "Test siren sound", "strobe": "Test strobe"}
 
 
-def filter_box_html(widget_id):
-    return (f'<input type="search" class="role-filter" id="{widget_id}-filter" '
-            f'placeholder="Filter by name or entity id" oninput="filterRoleSoon(\'{widget_id}\')">')
-
-
 def role_extras_html(widget_id, role, device_id, color):
     """Colour picker and test button after a role's widget (mirrored in
     roleExtrasHtml for the create dialog)."""
@@ -553,7 +548,12 @@ details.multi .menu{position:absolute;z-index:10;left:0;right:0;margin-top:.25re
 details.multi label.opt{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}
 details.multi label.opt:hover{background:var(--accent-soft)}
 .vols{max-width:480px;margin-top:.4rem}
-.role-filter{display:block;width:100%;max-width:480px;margin-bottom:.3rem;padding:.3rem .5rem;font-size:.82rem}
+.menu-filter{position:sticky;top:-.3rem;display:block;box-sizing:border-box;width:calc(100% - .8rem);margin:0 .4rem .3rem;padding:.35rem .5rem;font-size:.84rem;background:var(--surface);z-index:1}
+details.multi summary{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-right:1.6rem}
+details.multi summary::after{position:absolute;right:.65rem}
+details.multi label.opt[hidden]{display:none}
+details.multi .nomatch{display:block;padding:.35rem .7rem}
+details.multi .nomatch[hidden]{display:none}
 .color-pick{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-top:.4rem;font-size:.85rem}
 .color-pick[hidden]{display:none}
 .color-pick input[type=color]{width:2.4rem;height:1.6rem;padding:0;border:1px solid var(--border);border-radius:4px}
@@ -589,66 +589,81 @@ function filterEntities(){
 # card's "assign" widget (name already fixed to the device's own name).
 CANDIDATE_JS = r"""
 <script>
-function optionHtml(c, currentValue){
-  var used = c.in_use && c.in_use.length ? " [in use: " + c.in_use.join(", ") + "]" : "";
-  var sel = (c.entity_id === currentValue) ? " selected" : "";
-  var color = c.color ? ' data-color="1"' : '';
-  var label = c.friendly_name + " (" + c.entity_id + ") = " + c.state + used;
-  return '<option value="' + c.entity_id.replace(/"/g,'&quot;') + '"' + sel + color + '>' + label.replace(/</g,'&lt;') + '</option>';
-}
-
 function fetchCandidates(type, role, name, all, cb){
   var url = "/api/candidates?type=" + encodeURIComponent(type) + "&role=" + encodeURIComponent(role)
           + "&name=" + encodeURIComponent(name) + "&all=" + (all ? "1" : "0");
   fetch(url).then(function(r){ return r.json(); }).then(cb);
 }
 
-function populateSelect(selectEl, data, currentValue){
-  var opts = '<option value="">(none)</option>' + data.candidates.map(function(c){ return optionHtml(c, currentValue); }).join("");
-  selectEl.innerHTML = opts;
-  if (currentValue) selectEl.value = currentValue;
-  if (currentValue && selectEl.value !== currentValue) {
-    var extra = document.createElement('option');
-    extra.value = currentValue;
-    extra.textContent = currentValue + ' (current - not in top matches)';
-    extra.selected = true;
-    selectEl.insertBefore(extra, selectEl.firstChild.nextSibling);
-  }
-}
-
-// Multi roles (e.g. a siren's speakers) are a checkbox dropdown
-// (<details class="multi">) whose value is the checked entities, comma-joined.
+// Role pickers are a dropdown (<details class="multi">) with a filter line at
+// the top of its menu. Multi roles (a siren's speakers) are checkboxes whose
+// value is the checked entities, comma-joined; single roles (class "single")
+// are radios with a "(none)" choice, and picking one closes the dropdown.
 function escAttr(t){ return String(t).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
 function multiValue(el){
-  return Array.prototype.map.call(el.querySelectorAll('input:checked'), function(i){ return i.value; }).join(',');
+  return Array.prototype.map.call(el.querySelectorAll('.opts input:checked'), function(i){ return i.value; }).filter(Boolean).join(',');
 }
 function multiSummary(el){
-  var on = Array.prototype.map.call(el.querySelectorAll('input:checked'), function(i){ return i.dataset.label; });
+  var on = Array.prototype.map.call(el.querySelectorAll('.opts input:checked'), function(i){ return i.value ? i.dataset.label : ''; }).filter(Boolean);
   el.querySelector('summary').textContent = !on.length ? '(none)'
     : (on.length <= 2 ? on.join(', ') : on.length + ' selected');
 }
-function populateMulti(el, data, currentCsv){
-  var chosen = (currentCsv || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
+// The menu's filter line and option list, created on first use.
+function menuOpts(el){
+  var menu = el.querySelector('.menu');
+  var opts = menu.querySelector('.opts');
+  if (opts) return opts;
+  menu.innerHTML = '<input type="search" class="menu-filter" placeholder="Type to filter by name or entity id" autocomplete="off"><div class="opts"></div>';
+  var f = menu.querySelector('.menu-filter');
+  f.addEventListener('input', function(){ filterRoleSoon(el.id); });
+  f.addEventListener('keydown', function(e){
+    if (e.key === 'Enter') e.preventDefault();
+    if (e.key === 'Escape'){ e.preventDefault(); el.open = false; }
+  });
+  el.addEventListener('toggle', function(){
+    if (el.open) f.focus();
+    else if (f.value){ f.value = ''; applyFilter(el, roleValue(el)); }
+  });
+  return menu.querySelector('.opts');
+}
+function rowInfo(c){
+  var used = c.in_use && c.in_use.length ? ' [in use: ' + c.in_use.join(', ') + ']' : '';
+  return {id: c.entity_id, short: c.friendly_name, vol: c.volume, color: c.color,
+          text: c.friendly_name + ' (' + c.entity_id + ') = ' + c.state + used};
+}
+function populateRole(el, data, current){
+  var single = el.classList.contains('single');
+  var chosen = (current || '').split(',').map(function(x){ return x.trim(); }).filter(Boolean);
+  if (single) chosen = chosen.slice(0, 1);
+  el._info = el._info || {};
   var seen = {};
   var rows = data.candidates.map(function(c){
-    seen[c.entity_id] = true;
-    var used = c.in_use && c.in_use.length ? ' [in use: ' + c.in_use.join(', ') + ']' : '';
-    return {id: c.entity_id, short: c.friendly_name, vol: c.volume, text: c.friendly_name + ' (' + c.entity_id + ') = ' + c.state + used};
+    var r = rowInfo(c); el._info[r.id] = r; seen[r.id] = true; return r;
   });
   chosen.forEach(function(id){
-    if (!seen[id]) rows.unshift({id: id, short: id, text: id + ' (current - not in these matches)'});
+    if (!seen[id]) rows.unshift(el._info[id] || {id: id, short: id, text: id + ' (current - not in these matches)'});
   });
-  var menu = el.querySelector('.menu');
-  menu.innerHTML = rows.map(function(r){
+  var type = single ? 'radio' : 'checkbox', name = escAttr('pick-' + el.id);
+  var out = rows.map(function(r){
     var on = chosen.indexOf(r.id) >= 0 ? ' checked' : '';
     var vol = (r.vol === null || r.vol === undefined) ? '' : r.vol;
-    return '<label class="opt"><input type="checkbox" value="' + escAttr(r.id) + '" data-label="' + escAttr(r.short) + '" data-vol="' + vol + '"' + on + '> ' + escAttr(r.text) + '</label>';
-  }).join('') || '<span class="hint">No candidates.</span>';
+    return '<label class="opt"><input type="' + type + '" name="' + name + '" value="' + escAttr(r.id) + '" data-label="' + escAttr(r.short)
+      + '" data-vol="' + vol + '"' + (r.color ? ' data-color="1"' : '') + on + '> ' + escAttr(r.text) + '</label>';
+  }).join('');
+  if (single) out = '<label class="opt none"><input type="radio" name="' + name + '" value="" data-label="(none)"' + (chosen.length ? '' : ' checked') + '> (none)</label>' + out;
+  out += '<span class="hint nomatch"' + (rows.length ? ' hidden' : '') + '>No matching entities.</span>';
+  menuOpts(el).innerHTML = out;
+  el._populated = true;
   multiSummary(el);
   renderVolumes(el);
+  updateColor(el);
   if (!el.dataset.wired){
     el.dataset.wired = '1';
-    el.addEventListener('change', function(){ multiSummary(el); renderVolumes(el); });
+    el.addEventListener('change', function(e){
+      if (e.target.classList.contains('menu-filter')) return;
+      multiSummary(el); renderVolumes(el); updateColor(el);
+      if (single) el.open = false;
+    });
     document.addEventListener('click', function(e){ if (el.open && !el.contains(e.target)) el.open = false; });
   }
 }
@@ -663,7 +678,7 @@ function renderVolumes(el){
   try { saved = JSON.parse(el.dataset.volumes || '{}') || {}; } catch (e) {}
   box.querySelectorAll('input[type=range]').forEach(function(r){ saved[r.dataset.entity] = +r.value; });
   el.dataset.volumes = JSON.stringify(saved);
-  var checked = el.querySelectorAll('input[type=checkbox]:checked');
+  var checked = el.querySelectorAll('.opts input[type=checkbox]:checked');
   box.innerHTML = Array.prototype.map.call(checked, function(i){
     var v = saved[i.value], note = '';
     if (v === undefined){
@@ -688,52 +703,61 @@ function volumesValue(el){
   volBox(el).querySelectorAll('input[type=range]').forEach(function(r){ out[r.dataset.entity] = +r.value; });
   return JSON.stringify(out);
 }
-function roleValue(el){ return el.tagName === 'DETAILS' ? multiValue(el) : el.value; }
+function roleValue(el){ return multiValue(el); }
+// The role's choice: what is ticked once the menu is built, else the saved one.
+function currentOf(el){ return el._populated ? roleValue(el) : (el.dataset.current || ''); }
 function fillRole(el, data, current){
-  el._data = data; el._all = null;
-  var f = document.getElementById(el.id + '-filter');
-  if (f && f.value.trim()) applyFilter(el, current); else renderRole(el, data, current);
+  el._data = data; el._all = null; el._showingAll = false;
+  populateRole(el, data, current);
+  var f = el.querySelector('.menu-filter');
+  if (f && f.value.trim()) applyFilter(el, roleValue(el));
 }
-function renderRole(el, data, current){
-  if (el.tagName === 'DETAILS') populateMulti(el, data, current); else populateSelect(el, data, current);
-  updateColor(el);
-}
-// Filter box: narrows a role's choices to entities whose name or id holds
-// every typed word, searching all candidates for the role, not just the
-// ranked top matches. Chosen entities always stay listed.
+// The filter line searches every candidate for the role, not just the ranked
+// top matches: the first word typed loads them all, then rows are hidden that
+// don't hold every typed word. Ticked entities always stay listed.
 var filterTimers = {};
 function filterRoleSoon(id){
   clearTimeout(filterTimers[id]);
   filterTimers[id] = setTimeout(function(){
     var el = document.getElementById(id);
-    if (el) applyFilter(el, roleValue(el) || el.dataset.current || '');
-  }, 200);
+    if (el) applyFilter(el, currentOf(el));
+  }, 150);
 }
 function applyFilter(el, current){
-  var f = document.getElementById(el.id + '-filter');
+  var f = el.querySelector('.menu-filter');
   var q = f ? f.value.trim().toLowerCase() : '';
-  if (!q){ if (el._data) renderRole(el, el._data, current); return; }
-  var words = q.split(/\s+/);
-  var show = function(all){
-    var hits = all.candidates.filter(function(c){
-      var hay = (c.friendly_name + ' ' + c.entity_id).toLowerCase();
-      return words.every(function(w){ return hay.indexOf(w) >= 0; });
-    });
-    renderRole(el, {candidates: hits, filtered: true, total_available: all.total_available}, current);
-    if (el.tagName === 'DETAILS') el.open = true;
-  };
-  if (el._all) show(el._all);
-  else fetchCandidates(el.dataset.type, el.dataset.role, '', true, function(d){ el._all = d; show(d); });
-}
-function filterBoxHtml(id){
-  return '<input type="search" class="role-filter" id="' + id + '-filter" placeholder="Filter by name or entity id" oninput="filterRoleSoon(\'' + id + '\')">';
+  if (!q){
+    if (el._showingAll && el._data){ el._showingAll = false; populateRole(el, el._data, current); }
+    el.querySelectorAll('.opts label.opt').forEach(function(l){ l.hidden = false; });
+    var nm = el.querySelector('.opts .nomatch'); if (nm) nm.hidden = !!el.querySelector('.opts label.opt:not(.none)');
+    return;
+  }
+  if (!el._all){
+    if (!el._fetching){
+      el._fetching = true;
+      fetchCandidates(el.dataset.type, el.dataset.role, '', true, function(d){
+        el._all = d; el._fetching = false; applyFilter(el, currentOf(el));
+      });
+    }
+    return;
+  }
+  if (!el._showingAll){ el._showingAll = true; populateRole(el, el._all, current); }
+  var words = q.split(/\s+/), shown = 0;
+  el.querySelectorAll('.opts label.opt').forEach(function(l){
+    var i = l.querySelector('input');
+    var hay = l.textContent.toLowerCase();
+    var ok = i.checked || (!l.classList.contains('none') && words.every(function(w){ return hay.indexOf(w) >= 0; }));
+    l.hidden = !ok;
+    if (ok && !l.classList.contains('none')) shown++;
+  });
+  el.querySelector('.opts .nomatch').hidden = shown > 0;
 }
 // Colour strobe: shown when the chosen light supports RGB.
 function colorBox(el){ return el && el.id ? document.getElementById(el.id + '-color') : null; }
 function updateColor(el){
-  var box = colorBox(el); if (!box || el.tagName !== 'SELECT') return;
-  var opt = el.options[el.selectedIndex];
-  box.hidden = !(opt && opt.dataset.color === '1');
+  var box = colorBox(el); if (!box) return;
+  // Shown when any chosen light can do colour; the others just flash.
+  box.hidden = !el.querySelector('.opts input:checked[data-color="1"]');
 }
 function colorValue(el){
   var box = colorBox(el);
@@ -1048,8 +1072,9 @@ device; each device's own "Desired entity not shown here" search covers this sam
                         widget = (widget.replace("<details ", f'<details data-volumes="{html.escape(vols)}" ', 1)
                                   + f'<div class="vols" id="sel-{widget_id}-vols"></div>')
                 else:
-                    widget = f'<select {attrs} onchange="updateColor(this)"></select>'
-                widget = filter_box_html(f"sel-{widget_id}") + widget + role_extras_html(
+                    widget = (f'<details class="multi single" {attrs}><summary>Loading...</summary>'
+                              f'<div class="menu"></div></details>')
+                widget = widget + role_extras_html(
                     f"sel-{widget_id}", role, d["id"], d.get("colors", {}).get(role_key, ""))
                 role_rows.append(f"""<div class="role-row">
   <div class="role-label">{html.escape(role["label"])}{req}</div>
@@ -1090,7 +1115,7 @@ function reloadCardRole(widgetId, deviceId, role, type){
   var name = document.getElementById('card-' + deviceId).dataset.name;
   var all = document.getElementById('wide-' + widgetId).checked;
   var sel = document.getElementById('sel-' + widgetId);
-  var current = roleValue(sel) || sel.dataset.current || null;
+  var current = currentOf(sel);
   fetchCandidates(type, role, name, all, function(data){
     fillRole(sel, data, current);
     var hint = document.getElementById('hint-' + widgetId);
@@ -1105,7 +1130,7 @@ function reloadCardRole(widgetId, deviceId, role, type){
 }
 function saveDevice(deviceId){
   var card = document.getElementById('card-' + deviceId);
-  var selects = card.querySelectorAll('select[id^="sel-' + deviceId + '__"], details[id^="sel-' + deviceId + '__"]');
+  var selects = card.querySelectorAll('details[id^="sel-' + deviceId + '__"]');
   var params = {device_id: deviceId, published: document.getElementById('pub-' + deviceId).checked ? '1' : '0'};
   selects.forEach(function(sel){
     params['role_' + sel.dataset.role] = roleValue(sel);
@@ -1140,10 +1165,9 @@ function onTypeChange(){
       return '<div class="role-row">'
         + '<div class="role-label">' + r.label + req + '</div>'
         + '<div class="role-body">'
-        + filterBoxHtml('cd-role-' + r.key)
         + (r.multi ? '<details class="multi" id="cd-role-' + r.key + '" data-type="' + type + '" data-role="' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>'
                      + (r.volume ? '<div class="vols" id="cd-role-' + r.key + '-vols"></div>' : '')
-                   : '<select id="cd-role-' + r.key + '" data-type="' + type + '" data-role="' + r.key + '" onchange="updateColor(this)"></select>')
+                   : '<details class="multi single" id="cd-role-' + r.key + '" data-type="' + type + '" data-role="' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>')
         + roleExtrasHtml('cd-role-' + r.key, r, '')
         + '<label class="inline"><input type="checkbox" id="cd-wide-' + r.key + '" onchange="reloadCreateCandidates(\\'' + r.key + '\\')"> Desired entity not shown here - search all entities</label>'
         + '<div class="hint" id="cd-hint-' + r.key + '"></div>'
@@ -1198,7 +1222,7 @@ document.addEventListener('DOMContentLoaded', function(){
     clearTimeout(nameDebounce);
     nameDebounce = setTimeout(onNameInput, 300);
   });
-  document.querySelectorAll('select[id^="sel-"], details[id^="sel-"]').forEach(function(sel){
+  document.querySelectorAll('details[id^="sel-"]').forEach(function(sel){
     var widgetId = sel.id.slice(4);
     var deviceId = sel.dataset.device, role = sel.dataset.role, type = sel.dataset.type;
     var current = sel.dataset.current || null;
@@ -1282,7 +1306,7 @@ to search the full list of entities that could fill that role.</p>
             roles = {"primary": ",".join(entities)}
         elif kind == "strobe":
             entities = [e for e in split_role(form.get("entities"))
-                        if e.startswith(("light.", "switch."))][:1]
+                        if e.startswith(("light.", "switch."))]
             roles = {"light": ",".join(entities)}
         else:
             self._send_json({"ok": False, "error": "unknown test"}, status=400)
@@ -1375,7 +1399,7 @@ by the image md5 from the firmware catalogue, then the chime reconnects reportin
   <h2>Speakers</h2>
   <details class="multi" id="players">
     <summary>{html.escape(summary)}</summary>
-    <div class="menu">{opts}</div>
+    <div class="menu"><input type="search" class="menu-filter" placeholder="Type to filter by name or entity id" autocomplete="off">{opts}</div>
   </details>
   <span class="hint">Home Assistant media players that play the chime; tick as many as you like.
   They fetch the ringtone from this container over HTTP on port {CHIME_RINGTONE_PORT}.</span>
@@ -1399,6 +1423,17 @@ by the image md5 from the firmware catalogue, then the chime reconnects reportin
       : (on.length <= 2 ? on.join(', ') : on.length + ' speakers selected');
   }});
   document.addEventListener('click', function(e){{ if (d.open && !d.contains(e.target)) d.open = false; }});
+  var f = d.querySelector('.menu-filter');
+  var filt = function(){{
+    var words = f.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    d.querySelectorAll('label.opt').forEach(function(l){{
+      var hay = l.textContent.toLowerCase();
+      l.hidden = !(l.querySelector('input').checked || words.every(function(w){{ return hay.indexOf(w) >= 0; }}));
+    }});
+  }};
+  f.addEventListener('input', filt);
+  f.addEventListener('keydown', function(e){{ if (e.key === 'Enter') e.preventDefault(); if (e.key === 'Escape') d.open = false; }});
+  d.addEventListener('toggle', function(){{ if (d.open) f.focus(); else if (f.value){{ f.value = ''; filt(); }} }});
 }})();
 function testTrack(n, btn){{
   btn.disabled = true;
