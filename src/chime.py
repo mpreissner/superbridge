@@ -5,7 +5,9 @@ Protect adopts it like a real chime: discovery (discovery_responder.py) shows
 an adoptable "UP Chime PoE"; adoption POSTs the token to https://<ip>:8080/api/adopt;
 the chime then dials the console's wss :7442 with subprotocol ucp4 and serves
 Protect's requests. A doorbell ring arrives as a playSpeaker request, which is
-played on the HA media players mapped to the requested track.
+played on the HA media players mapped to the requested track. Firmware
+updates are simulated: the version Protect installs is named by its md5 and
+persisted, then the chime "reboots" (reconnects reporting the new version).
 
 Spec: docs/specs/virtual-chime.md
 """
@@ -20,9 +22,11 @@ import ssl
 import struct
 import threading
 import time
+import urllib.parse
 import urllib.request
 import zlib
 
+import fw_catalog
 import sb_config
 from ws_client import encode_ws_frame, decode_frame
 
@@ -40,8 +44,11 @@ GATEWAY_IP = sb_config.env("GATEWAY_IP")
 CHIME_MAC = sb_config.chime_mac()
 DEVICE_ID, GUID = sb_config.chime_identity()
 DEVICE_TYPE = "UP Chime PoE"
-VERSION = "9.9.9"
 HARDWARE_REVISION = "1"
+FUS_PRODUCT = "up-chime"
+REBOOT_SECONDS = 15
+FW_MAX_BYTES = 16 * 1024 * 1024
+LINK_SPEED_MBPS = 1000
 
 RING_MAX_SECONDS = 30
 DEBOUNCE_SECONDS = 3
@@ -68,8 +75,26 @@ def _save_json(path, obj):
     os.replace(tmp, path)
 
 
+_state_lock = threading.Lock()
+
+
 def load_state():
     return _load_json(STATE_FILE, {"adopted": False, "token": None})
+
+
+def update_state(**changes):
+    """Merge changes into chime_state.json (adoption and firmware share it)."""
+    with _state_lock:
+        state = _load_json(STATE_FILE, {})
+        if not isinstance(state, dict):
+            state = {}
+        state.update(changes)
+        _save_json(STATE_FILE, state)
+        return state
+
+
+def current_version():
+    return sb_config.chime_fw_version(STATE_FILE)
 
 
 def load_config():
@@ -241,11 +266,11 @@ def ring(track_no, volume=None, repeat=1):
 
 def info_body():
     return {
-        "version": VERSION,
-        "sw_version": VERSION,
+        "version": current_version(),
+        "sw_version": current_version(),
         "uptime": int(time.time() - _START),
         "hardwareRevision": HARDWARE_REVISION,
-        "featureFlags": {},
+        "featureFlags": {"hasHttpsClientOTA": True},
         "anonymousDeviceId": DEVICE_ID,
         "mac": CHIME_MAC,
         "type": DEVICE_TYPE,
@@ -268,8 +293,106 @@ def audio_info_body():
     return {"status": "ok", "speaker": speaker}
 
 
+# --- Firmware update (simulated) --------------------------------------------
+
+_reboot_until = 0.0
+_update_lock = threading.Lock()
+
+
+def _download_md5(uri, timeout):
+    """md5 of the image at uri (Protect's /internal/update), not kept on disk."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    req = urllib.request.Request(uri, headers={"User-Agent": "SuperBridge-Chime"})
+    h, size = hashlib.md5(), 0
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+        while True:
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > FW_MAX_BYTES:
+                raise ValueError(f"image larger than {FW_MAX_BYTES} bytes")
+            h.update(chunk)
+    return h.hexdigest(), size
+
+
+def _uri_version(uri):
+    q = urllib.parse.parse_qs(urllib.parse.urlparse(uri or "").query)
+    ver = fw_catalog._parse_version((q.get("version") or [""])[0])
+    return ".".join(map(str, ver)) if ver else None
+
+
+def _resolve_version(md5, uri):
+    """(version, source): catalogue (local, then live FUS) by md5, else the
+    version Protect put in the update URI."""
+    if md5:
+        try:
+            ver, source = fw_catalog.version_for_md5(md5, FUS_PRODUCT)
+            if ver:
+                return ".".join(map(str, ver)), source
+        except Exception as e:  # noqa: BLE001
+            log(f"  firmware catalogue lookup failed: {e!r}")
+    ver = _uri_version(uri)
+    return (ver, "update URI") if ver else (None, None)
+
+
+def _run_update(body, image=None):
+    global _reboot_until
+    if not _update_lock.acquire(blocking=False):
+        log("  firmware update already running; ignoring")
+        return
+    try:
+        time.sleep(1)  # let the response reach Protect first
+        uri = body.get("uri") if isinstance(body, dict) else None
+        md5 = (body.get("md5") or "").lower() if isinstance(body, dict) else ""
+        if image is not None:
+            md5 = hashlib.md5(image).hexdigest()
+            log(f"  firmware image pushed inline: {len(image)} bytes md5={md5}")
+        elif uri:
+            safe_uri = uri.split("?", 1)[0]
+            timeout = min(max(float(body.get("timeoutMs") or 60000) / 1000, 10), 300)
+            try:
+                got, size = _download_md5(uri, timeout)
+                log(f"  downloaded {size} bytes from {safe_uri}, md5={got}")
+                if md5 and got != md5:
+                    log(f"  md5 mismatch (expected {md5}); update failed, staying on {current_version()}")
+                    return
+                md5 = got
+            except Exception as e:  # noqa: BLE001
+                log(f"  download from {safe_uri} failed ({e!r}); trusting Protect's md5")
+        ver, source = _resolve_version(md5, uri)
+        if not ver:
+            log(f"  could not name firmware md5={md5 or '?'}; staying on {current_version()}")
+            return
+        old = current_version()
+        update_state(fw_version=ver, fw_md5=md5 or None,
+                     fw_updated_at=datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
+        log(f"  firmware {old} -> {ver} (from {source}); rebooting for {REBOOT_SECONDS}s")
+        _reboot_until = time.time() + REBOOT_SECONDS
+        _reconnect.set()
+    finally:
+        _update_lock.release()
+
+
+def start_update(body):
+    image = body if isinstance(body, (bytes, bytearray)) else None
+    if image is None and not isinstance(body, dict):
+        body = {}
+    threading.Thread(target=_run_update, args=({} if image is not None else body, image),
+                     daemon=True).start()
+
+
 def handle_request(action, body):
+    if action in ("updateFirmware", "updateSoftware"):
+        start_update(body)
+        return {"status": "ok"}
     body = body if isinstance(body, dict) else {}
+    if action == "changeUserPassword":
+        return {}  # nothing to protect; never log the body (it holds passwords)
+    if action == "networkStatus":
+        return {"linkSpeedMbps": LINK_SPEED_MBPS}
     if action == "getInfo":
         return info_body()
     if action == "getAudioInfo":
@@ -278,8 +401,7 @@ def handle_request(action, body):
         track_no = body.get("track_no", 1)
         ring(track_no, body.get("volume"), body.get("repeat", 1))
         return {"status": "ok"}
-    if action not in ("updatePassword", "getNetworkStatus", "updateFirmware", "checkUpdate"):
-        log(f"  unhandled action {action}: {json.dumps(body)[:500]}")
+    log(f"  unhandled action {action}: {json.dumps(body)[:500]}")
     return {}
 
 
@@ -326,7 +448,8 @@ def connect_once(state):
         log("not adopted and no token; waiting for /api/adopt")
         _reconnect.wait(30)
         return
-    log(f"dialing {CONSOLE_IP}:{CONSOLE_PORT} as {DEVICE_TYPE} {CHIME_MAC} (adopted={adopted})")
+    log(f"dialing {CONSOLE_IP}:{CONSOLE_PORT} as {DEVICE_TYPE} {CHIME_MAC} "
+        f"fw {current_version()} (adopted={adopted})")
     raw = socket.create_connection((CONSOLE_IP, CONSOLE_PORT), timeout=10)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
@@ -342,7 +465,7 @@ def connect_once(state):
             "x-adopted": "true" if adopted else "false",
             "x-ip": GATEWAY_IP,
             "x-device-id": DEVICE_ID,
-            "x-version": VERSION,
+            "x-version": current_version(),
             "x-guid": GUID,
         }
         if token and not adopted:
@@ -371,8 +494,7 @@ def connect_once(state):
             return
         log("  connected")
         if not adopted:
-            state = {"adopted": True, "token": None}
-            _save_json(STATE_FILE, state)
+            state = update_state(adopted=True, token=None)
             log("  adopted; token dropped")
 
         conn.settimeout(1)
@@ -430,6 +552,10 @@ def connect_once(state):
 def client_loop():
     backoff = 1
     while True:
+        rebooting = _reboot_until - time.time()
+        if rebooting > 0:
+            time.sleep(rebooting)
+            log(f"  rebooted on firmware {current_version()}")
         _reconnect.clear()
         if not load_config().get("enabled"):
             _reconnect.wait(30)
@@ -481,7 +607,7 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
                 log("  adopt without token; ignoring")
                 self._reply({})
                 return
-            _save_json(STATE_FILE, {"adopted": False, "token": token})
+            update_state(adopted=False, token=token)
             log(f"  stored adoption token; hosts={mgmt.get('hosts')}")
             self._reply({})
             _reconnect.set()
@@ -505,7 +631,7 @@ def serve_api():
 
 
 def main():
-    log(f"virtual chime {CHIME_MAC} device_id={DEVICE_ID} enabled={bool(load_config().get('enabled'))}")
+    log(f"virtual chime {CHIME_MAC} fw {current_version()} device_id={DEVICE_ID} enabled={bool(load_config().get('enabled'))}")
     threading.Thread(target=serve_api, daemon=True).start()
     client_loop()
 

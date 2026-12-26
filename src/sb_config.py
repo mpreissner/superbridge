@@ -75,6 +75,25 @@ def chime_identity():
     guid = env("CHIME_GUID", "") or str(uuid.uuid5(uuid.NAMESPACE_OID, base + ":chime-guid"))
     return device_id, guid
 
+
+# A real UP Chime PoE release (FUS up-chime / esp32-d0wd), one behind the
+# latest, so Protect shows a plausible version and offers its update path.
+CHIME_BASELINE_FW = "1.7.18"
+
+
+def chime_fw_version(state_file="/opt/superbridge/chime_state.json"):
+    """The firmware version the virtual chime reports: the one its last
+    simulated update installed (chime_state.json fw_version), else baseline."""
+    try:
+        with open(state_file) as f:
+            ver = json.load(f).get("fw_version")
+        if isinstance(ver, str) and ver.count(".") == 2:
+            return ver
+    except (OSError, ValueError, AttributeError):
+        pass
+    return CHIME_BASELINE_FW
+
+
 _protect = None
 
 

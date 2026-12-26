@@ -41,6 +41,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
+import sb_config
+
 HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
 ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
 CHIME_CONFIG_FILE = "/opt/superbridge/chime.json"
@@ -916,12 +918,17 @@ to search the full list of entities that could fill that role.</p>
 <td>{test}</td></tr>""")
         status = ('<span class="pill published">Adopted</span>' if state.get("adopted")
                   else '<span class="pill draft">Not adopted</span>')
+        fw = html.escape(sb_config.chime_fw_version(CHIME_STATE_FILE))
+        fw_note = (f' (updated {html.escape(str(state["fw_updated_at"]))})'
+                   if state.get("fw_updated_at") else "")
         saved = '<p class="ok">Saved.</p>' if query.get("saved") else ""
         body = PAGE_HEAD + f"""
 <nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
 <h1>Virtual chime {status}</h1>
 <p>Presents a UniFi <b>Smart PoE Chime</b> to Protect. Adopt it in Protect, pair it with a doorbell,
 and pick a ringtone there: each ringtone below is a track that plays on its Home Assistant media players.</p>
+<p class="hint">Firmware {fw}{fw_note}. Protect's firmware updates are simulated: the version is named
+by the image md5 from the firmware catalogue, then the chime reconnects reporting it.</p>
 {err}{saved}
 <form method="post" action="/chime/save" class="card">
   <label class="inline"><input type="checkbox" name="enabled" value="1"{" checked" if cfg.get("enabled") else ""}>

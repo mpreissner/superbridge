@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Local copy of Ubiquiti's SuperLink sensor firmware catalogue.
+"""Local copy of Ubiquiti's firmware catalogue for the devices SuperBridge emulates
+(SuperLink sensors and the virtual chime).
 
 An OTA push never states its version, so SuperBridge names it by the image
 md5. The firmware update service (FUS) maps md5 to version, but Protect VLANs
@@ -23,9 +24,16 @@ import urllib.request
 
 CATALOG_FILE = os.environ.get("SUPERBRIDGE_FW_CATALOG", "/opt/superbridge/fw_catalog.json")
 FUS_URL = "https://fw-update.ui.com/api/firmware-latest"
-FUS_PLATFORM = "st50h"  # every USL type in module 38067
-# FUS product family per USL sensor type (lora_gateway SENSOR_PROFILES).
-PRODUCTS = ("usl-entry", "usl-motion", "usl-environmental", "usl-smoke")
+# FUS product -> platform: each USL sensor type (lora_gateway SENSOR_PROFILES,
+# all st50h per module 38067) and the UP Chime PoE (chime.py).
+PLATFORMS = {
+    "usl-entry": "st50h",
+    "usl-motion": "st50h",
+    "usl-environmental": "st50h",
+    "usl-smoke": "st50h",
+    "up-chime": "esp32-d0wd",
+}
+PRODUCTS = tuple(PLATFORMS)
 
 
 def _parse_version(s):
@@ -55,7 +63,7 @@ def _save(data):
 def fetch(product, timeout=8):
     """{md5: {"product", "version"}} of FUS's latest release records for product."""
     q = urllib.parse.urlencode([("filter", f"eq~~product~~{product}"),
-                                ("filter", f"eq~~platform~~{FUS_PLATFORM}"),
+                                ("filter", f"eq~~platform~~{PLATFORMS[product]}"),
                                 ("filter", "eq~~channel~~release")])
     req = urllib.request.Request(f"{FUS_URL}?{q}", headers={"User-Agent": "SuperBridge"})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -92,7 +100,12 @@ def version_for(image, product, timeout=4):
 
     Returns (version or None, source). Raises only if the catalogue misses
     and the live query fails, so the caller can say why."""
-    md5 = hashlib.md5(image).hexdigest()
+    return version_for_md5(hashlib.md5(image).hexdigest(), product, timeout)
+
+
+def version_for_md5(md5, product, timeout=4):
+    """As version_for, for an image known only by its md5."""
+    md5 = md5.lower()
     ver = lookup(md5)
     if ver:
         return ver, "catalogue"

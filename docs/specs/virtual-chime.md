@@ -73,10 +73,10 @@ is the same codec as `lora_gateway.py`. As the client we must mask our frames.
 
 | action | our answer |
 |---|---|
-| getInfo | `{version, uptime, hardwareRevision, featureFlags:{}, anonymousDeviceId}` |
-| updatePassword | `{}` |
-| getNetworkStatus | `{}` (wired; nothing Protect needs) |
-| update.check / updateFirmware | `{}`, never install anything |
+| getInfo | `{version, uptime, hardwareRevision, featureFlags:{hasHttpsClientOTA:true}, anonymousDeviceId}` |
+| changeUserPassword | `{username, passwordOld, passwordNew}` → `{}`; nothing stored, body never logged |
+| networkStatus | `{linkSpeedMbps: 1000}` (wired) |
+| updateFirmware / updateSoftware | `{status:"ok"}`, then the simulated update below |
 | getAudioInfo | `{status:"ok", speaker:[{name, track_no, md5, state:"exist"}, ...]}` |
 | syncRingtone | skipped by Protect unless `featureFlags.supportCustomRingtone`, which we never set |
 | playSpeaker | `{track_no, volume, repeat}` → play on HA, reply `{status:"ok"}` |
@@ -143,7 +143,36 @@ all while the chime is disabled, meaning no `chime.json` or it is disabled.
 |---|---|
 | `CHIME_MAC` env | default `0253C1A1E000` (locally administered, SuperBridge prefix) |
 | device id and guid | `sb_config.chime_identity() (uuid5 of DEVICE_ID, overridable with CHIME_DEVICE_ID / CHIME_GUID)` (per-service override, falls back to the shared ones) |
-| firmware | `"9.9.9"` in both x-version and getInfo |
+| firmware | `sb_config.chime_fw_version()`: `chime_state.fw_version`, else baseline `1.7.18` (a real release, one behind the latest), in x-version, getInfo and discovery TLV 0x03 |
+
+### Firmware (simulated updates, like the USL sensors)
+
+Protect compares the reported version against the latest `up-chime` /
+`esp32-d0wd` release (local firmware, then fw-update.ui.com) and offers an update
+when the chime is behind. That is why the baseline is a real release below the
+latest. A fake version above every release (the old 9.9.9) is never offered one.
+
+For a chime at or above 1.3.7 (`hasHttpsClientOTA`), `devices.updateFirmware` sends
+`updateFirmware {uri, timeoutMs, md5, fwPath}`. The uri is Protect's own
+`https://<nvr>:7443/internal/update?platform&product&updateType&version&mac`.
+Older chimes get the raw image as the request body (`chime.upgrade`). Both are
+handled.
+
+1. Reply `{status:"ok"}` at once. The update runs on a thread.
+2. Download the uri, hashing it as it streams; nothing is written to disk. If
+   the download md5 differs from Protect's md5, the update fails and the chime
+   stays on its version. If the download fails, trust Protect's md5.
+3. Name the version by its md5: `fw_catalog.version_for_md5(md5, "up-chime")`
+   (local catalogue, then live FUS). If that misses, use the `version` in the uri.
+4. Merge `fw_version`, `fw_md5` and `fw_updated_at` into `chime_state.json`.
+   Every state write merges, so adoption never drops the firmware fields.
+5. "Reboot": drop the WebSocket and wait `REBOOT_SECONDS` (15). Then reconnect
+   with the new x-version. Protect's verify step reads x-version, which
+   completes the update.
+
+`fw_catalog` maps each FUS product to its platform. `up-chime` → `esp32-d0wd`
+is now one of its products, so install and upgrade refreshes include it. The
+admin Chime page shows the current firmware.
 
 ### Configuration: admin UI
 
@@ -200,7 +229,7 @@ The existing **Chime** template in admin_server becomes a real feature:
 1. With the service running, Protect → Devices shows an adoptable
    "Smart PoE Chime". The CT 135 logs show the discovery replies.
 2. Adopt: the log shows `POST /api/adopt` with a token. The UCP4 connect is
-   accepted. The chime shows Connected with firmware 9.9.9.
+   accepted. The chime shows Connected with firmware 1.7.18.
 3. Pair it with a doorbell and pick a track. The Protect chime page's "Test"
    (play-speaker REST) plays on the HA speaker.
 4. A real doorbell press plays the mapped sound. Repeat is honored. A second
@@ -209,3 +238,7 @@ The existing **Chime** template in admin_server becomes a real feature:
    without a token, and no offline period longer than the ping window shows.
 6. Disable the chime in the admin: discovery stops answering for it, and the
    service idles.
+7. Protect offers the 1.7.20 update. Apply it: the chime log shows the download,
+   the md5 match and "firmware 1.7.18 -> 1.7.20 (from catalogue)". The chime goes
+   offline for about 15 s and comes back on 1.7.20 with no update offered. The
+   version survives a service restart.

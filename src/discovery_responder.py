@@ -29,7 +29,6 @@ STATE_FILE = "/opt/superbridge/state.json"  # owned by ws_client.py
 CHIME_MAC = sb_config.chime_mac()
 CHIME_PLATFORM = "UP Chime PoE"
 CHIME_HOSTNAME = "SuperBridge Chime"
-CHIME_FWVERSION = "9.9.9"
 CHIME_STATE_FILE = "/opt/superbridge/chime_state.json"  # owned by chime.py
 CHIME_CONFIG_FILE = "/opt/superbridge/chime.json"
 CHIME_DEVICE_ID, _chime_guid = sb_config.chime_identity()
@@ -105,7 +104,7 @@ def build_chime_response(command):
         (0x0C, CHIME_PLATFORM.encode()),  # PLATFORM -> chime SKU
         (0x14, CHIME_PLATFORM.encode()),  # MODEL
         (0x17, struct.pack(">I", int(not adopted))),
-        (0x03, CHIME_FWVERSION.encode()),
+        (0x03, sb_config.chime_fw_version(CHIME_STATE_FILE).encode()),
         (0x20, CHIME_DEVICE_ID.encode()),
     ]
     if adopted:
