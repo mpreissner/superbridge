@@ -266,6 +266,15 @@ The existing **Chime** template in admin_server becomes a real feature:
   `/opt/superbridge/chime.log`, and the install.sh unit list includes it.
 - CT 135 only. CT 137 waits until you say it's baked.
 
+### Protect's copy in Home Assistant
+
+Once adopted, Protect's HA integration adds the chime back to HA as a "Smart
+PoE Chime" device (play chime/buzzer buttons, volume, last ring). It is built
+from HA's own speakers, so like the virtual sensors it is a duplicate:
+`ha_registry.py` (run by lora_gateway every 60 s) matches the chime's MAC and
+disables that device (`disabled_by: user`). As with sensors, a device it has
+handled once is never touched again, so re-enabling it by hand sticks.
+
 ## Limits and risks
 
 - **One chime per IP.** Protect POSTs `/api/adopt` to host:8080, and the body
