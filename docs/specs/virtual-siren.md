@@ -91,8 +91,8 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   triggering a panel can dispatch professional monitoring.
 - **Light role (light / switch):** one or more `light.*` or `switch.*`
   entities, which covers light switches and outlets. They flash together
-  (one shared on/off phase) while LIGHT_CONTROL is enabled, toggling every
-  3 s (`FLASH_SECONDS`). The first phase is on, unless every light is already
+  (one shared on/off phase) while LIGHT_CONTROL is enabled, toggling at the
+  device's strobe interval (3 s by default). The first phase is on, unless every light is already
   on and none flashes a colour, in which case it is off. When the control
   ends, each goes back to how it was before the alarm (on or off).
 - **Colour strobe:** a device may store `colors` (role → `#rrggbb`). For each
@@ -159,6 +159,14 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   has the same filter line. The All
   entities page has a client-side text filter with a row count, and its
   domain list now comes from the templates.
+- **Strobe interval (0.4.9):** a device may store `intervals` (role →
+  seconds) for roles with `interval: True` (the light role). The admin UI
+  shows a number box (step 0.1) under the strobe picker; the value is
+  rounded to tenths and clamped to 0.5-10 s, and blank or 3 s (the default)
+  is not stored. It reaches the siren through `ha_link.linked_devices` →
+  `siren.handle_set(intervals=)`, and the strobe test button sends the
+  current box value. While flashing, the controller sleeps until the next
+  flash rather than the 0.5 s tick, so intervals such as 1.7 s are kept.
 - **Siren and strobe lists (0.4.8):** these two roles set `pick` and
   `rank: False`.
   - **pick** (`pick_entity`) lists entities by kind:

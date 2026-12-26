@@ -52,7 +52,7 @@ def device_mac(device):
 
 
 def linked_devices():
-    """Published devices we can present, as [{mac, sysid, name, roles, volumes, colors}]."""
+    """Published devices we can present, as [{mac, sysid, name, roles, volumes, colors, intervals}]."""
     out = []
     for d in _load_json(ENTITY_MAP_FILE, {}).get("devices", []):
         sysid = LINKED_TYPES.get(d.get("superlink_type"))
@@ -62,7 +62,7 @@ def linked_devices():
             continue
         out.append({"mac": device_mac(d), "sysid": sysid, "name": d.get("name", ""),
                     "roles": d.get("roles", {}), "volumes": d.get("volumes", {}),
-                    "colors": d.get("colors", {})})
+                    "colors": d.get("colors", {}), "intervals": d.get("intervals", {})})
     return out
 
 

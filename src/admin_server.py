@@ -191,7 +191,8 @@ SUPERLINK_TEMPLATES = {
                       "match": [("siren", None), ("switch", None)],
                       "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
             "light": {"label": "Strobe light (light, light switch or outlet)", "required": False, "multi": True,
-                      "test": "strobe", "color": True, "pick": "strobe", "rank": False,
+                      "test": "strobe", "color": True, "interval": True,
+                      "pick": "strobe", "rank": False,
                       "prefer": ("light", {"strobe", "flood", "floodlight"}),
                       "match": [("light", None), ("switch", None)]},
         },
@@ -466,6 +467,36 @@ def colors_from_form(superlink_type, form, roles):
     return out
 
 
+# Strobe flash interval, same rule as siren.flash_seconds (siren.py needs
+# the gateway env, so it isn't imported here).
+FLASH_SECONDS, MIN_FLASH_SECONDS, MAX_FLASH_SECONDS = 3.0, 0.5, 10.0
+
+
+def parse_interval(value):
+    """Seconds between strobe flashes in tenths, clamped to 0.5-10; None
+    when blank or not a number."""
+    try:
+        secs = round(float(str(value).strip()), 1)
+    except (TypeError, ValueError):
+        return None
+    if secs != secs or secs in (float("inf"), float("-inf")):
+        return None
+    return max(MIN_FLASH_SECONDS, min(MAX_FLASH_SECONDS, secs))
+
+
+def intervals_from_form(superlink_type, form, roles):
+    """{role_key: seconds} from interval_<key> fields of interval roles that
+    have an entity mapped; blank or the default is left out."""
+    out = {}
+    for role_key, role in SUPERLINK_TEMPLATES[superlink_type]["roles"].items():
+        if not (role.get("interval") and roles.get(role_key)):
+            continue
+        secs = parse_interval(form.get(f"interval_{role_key}", ""))
+        if secs is not None and secs != FLASH_SECONDS:
+            out[role_key] = secs
+    return out
+
+
 def volumes_from_form(superlink_type, form, roles):
     """{entity_id: 0-100} from volumes_<key> JSON fields of volume roles,
     kept only for entities still mapped to that role."""
@@ -490,10 +521,17 @@ def volumes_from_form(superlink_type, form, roles):
 TEST_LABELS = {"sound": "Test siren sound", "strobe": "Test strobe"}
 
 
-def role_extras_html(widget_id, role, device_id, color):
-    """Colour picker and test button after a role's widget (mirrored in
-    roleExtrasHtml for the create dialog)."""
+def role_extras_html(widget_id, role, device_id, color, interval=None):
+    """Colour picker, flash interval and test button after a role's widget
+    (mirrored in roleExtrasHtml for the create dialog)."""
     out = ""
+    if role.get("interval"):
+        secs = parse_interval(interval) if interval is not None else None
+        out += (f'<div class="interval-pick" id="{widget_id}-interval">'
+                f'<label class="inline">Flash every <input type="number" min="{MIN_FLASH_SECONDS:g}" '
+                f'max="{MAX_FLASH_SECONDS:g}" step="0.1" value="{secs or FLASH_SECONDS:g}"> s</label>'
+                f'<span class="hint">On, then off, at this interval: {MIN_FLASH_SECONDS:g}-{MAX_FLASH_SECONDS:g} s, '
+                f'tenths allowed (e.g. 1.7).</span></div>')
     if role.get("color"):
         checked = " checked" if color else ""
         out += (f'<div class="color-pick" id="{widget_id}-color" hidden>'
@@ -629,6 +667,8 @@ details.multi .nomatch{display:block;padding:.35rem .7rem}
 details.multi .nomatch[hidden]{display:none}
 .color-pick{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-top:.4rem;font-size:.85rem}
 .color-pick[hidden]{display:none}
+.interval-pick{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-top:.4rem;font-size:.85rem}
+.interval-pick input[type=number]{width:4.5rem}
 .color-pick input[type=color]{width:2.4rem;height:1.6rem;padding:0;border:1px solid var(--border);border-radius:4px}
 .test-row{margin-top:.4rem}
 .ent-tools{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem}
@@ -839,9 +879,17 @@ function colorValue(el){
   if (!box || box.hidden || !box.querySelector('input[type=checkbox]').checked) return '';
   return box.querySelector('input[type=color]').value;
 }
+// Strobe flash interval, in tenths of a second.
+function intervalBox(el){ return el && el.id ? document.getElementById(el.id + '-interval') : null; }
+function intervalValue(el){
+  var box = intervalBox(el);
+  return box ? box.querySelector('input').value.trim() : '';
+}
 var TEST_LABELS = {sound: 'Test siren sound', strobe: 'Test strobe'};
 function roleExtrasHtml(id, r, deviceId){
   var out = '';
+  if (r.interval) out += '<div class="interval-pick" id="' + id + '-interval"><label class="inline">Flash every <input type="number" min="0.5" max="10" step="0.1" value="3"> s</label>'
+    + '<span class="hint">On, then off, at this interval: 0.5-10 s, tenths allowed (e.g. 1.7).</span></div>';
   if (r.color) out += '<div class="color-pick" id="' + id + '-color" hidden><label class="inline"><input type="checkbox"> Flash in this colour</label> '
     + '<input type="color" value="#ff0000"><span class="hint">Unchecked: the light keeps its own colour.</span></div>';
   if (r.test) out += '<div class="test-row"><button class="btn small" type="button" onclick="testRole(\'' + id + '\',\'' + r.test + '\',\'' + deviceId + '\')">'
@@ -852,7 +900,8 @@ function roleExtrasHtml(id, r, deviceId){
 function testRole(id, kind, deviceId){
   var el = document.getElementById(id), msg = document.getElementById(id + '-testmsg');
   var params = {kind: kind, device_id: deviceId, entities: roleValue(el),
-                volumes: volBox(el) ? volumesValue(el) : '', color: colorValue(el)};
+                volumes: volBox(el) ? volumesValue(el) : '', color: colorValue(el),
+                interval: intervalValue(el)};
   msg.textContent = 'Starting...';
   fetch('/siren/test', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
     .then(function(r){ return r.json(); })
@@ -960,6 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
         roles = [{"key": k, "label": r["label"], "required": r["required"],
                   "multi": bool(r.get("multi")),
                   "volume": bool(r.get("volume")), "color": bool(r.get("color")),
+                  "interval": bool(r.get("interval")),
                   "test": r.get("test", "")} for k, r in tmpl["roles"].items()]
         self._send_json({"roles": roles, "label": tmpl["label"], "note": require_any_note(st)})
 
@@ -1000,6 +1050,7 @@ class Handler(BaseHTTPRequestHandler):
             "roles": roles,
             "volumes": volumes_from_form(st, form, roles),
             "colors": colors_from_form(st, form, roles),
+            "intervals": intervals_from_form(st, form, roles),
             "published": published,
         })
         save_devices(devices)
@@ -1020,6 +1071,7 @@ class Handler(BaseHTTPRequestHandler):
         target["roles"] = roles
         target["volumes"] = volumes_from_form(target["superlink_type"], form, roles)
         target["colors"] = colors_from_form(target["superlink_type"], form, roles)
+        target["intervals"] = intervals_from_form(target["superlink_type"], form, roles)
         target["published"] = published
         save_devices(devices)
         self._send_json({"ok": True})
@@ -1152,7 +1204,8 @@ device; each device's own "Desired entity not shown here" search covers this sam
                     widget = (f'<details class="multi single" {attrs}><summary>Loading...</summary>'
                               f'<div class="menu"></div></details>')
                 widget = widget + role_extras_html(
-                    f"sel-{widget_id}", role, d["id"], d.get("colors", {}).get(role_key, ""))
+                    f"sel-{widget_id}", role, d["id"], d.get("colors", {}).get(role_key, ""),
+                    d.get("intervals", {}).get(role_key))
                 role_rows.append(f"""<div class="role-row">
   <div class="role-label">{html.escape(role["label"])}{req}</div>
   <div class="role-body">
@@ -1213,6 +1266,7 @@ function saveDevice(deviceId){
     params['role_' + sel.dataset.role] = roleValue(sel);
     if (volBox(sel)) params['volumes_' + sel.dataset.role] = volumesValue(sel);
     if (colorBox(sel)) params['color_' + sel.dataset.role] = colorValue(sel);
+    if (intervalBox(sel)) params['interval_' + sel.dataset.role] = intervalValue(sel);
   });
   var msg = document.getElementById('savemsg-' + deviceId);
   msg.textContent = 'Saving...';
@@ -1284,6 +1338,7 @@ function submitCreateDevice(){
     params['role_' + r.key] = roleValue(el);
     if (volBox(el)) params['volumes_' + r.key] = volumesValue(el);
     if (colorBox(el)) params['color_' + r.key] = colorValue(el);
+    if (intervalBox(el)) params['interval_' + r.key] = intervalValue(el);
   });
   fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
     .then(function(r){ return r.json(); })
@@ -1403,6 +1458,8 @@ to search the full list of entities that could fill that role.</p>
                 pass
         color = form.get("color", "").strip().lower()
         colors = {"light": color} if HEX_COLOR.fullmatch(color) else {}
+        secs = parse_interval(form.get("interval", "")) if kind == "strobe" else None
+        intervals = {"light": secs} if secs is not None else {}
         device_id = form.get("device_id", "")
         rtttl = stored_siren_rtttl(device_id) if kind == "sound" else None
         try:
@@ -1410,7 +1467,7 @@ to search the full list of entities that could fill that role.</p>
         except Exception as e:
             self._send_json({"ok": False, "error": f"siren module unavailable: {e}"}, status=500)
             return
-        siren.test(kind, device_id or "new", roles, volumes, colors, rtttl)
+        siren.test(kind, device_id or "new", roles, volumes, colors, rtttl, intervals)
         self._send_json({"ok": True, "seconds": siren.TEST_SOUND_SECONDS if kind == "sound"
                          else siren.TEST_LIGHT_SECONDS})
 
