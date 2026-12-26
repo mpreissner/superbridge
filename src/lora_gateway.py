@@ -9,7 +9,7 @@ but the bridge's own self-signed cert also works as client creds), subprotocol
 "ucp4", header "X-Mode: 0" required.
 
 Live probe evidence (2026-12-24): once ws_client.py advertised a nonzero
-lorabrd port in hello/paramAgreement, the real NVR (192.168.1.10) immediately
+lorabrd port in hello/paramAgreement, the real NVR immediately
 started dialing in here every ~20s with a plain WS upgrade request offering
 subprotocol "ucp4" - but with NO client cert and NO X-Mode header. So this
 revision completes the WS handshake (echoing the ucp4 subprotocol, declining

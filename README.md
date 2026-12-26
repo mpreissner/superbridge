@@ -1,9 +1,27 @@
 # SuperBridge
 
 A virtual UniFi SuperLink Gateway that UniFi Protect can adopt, presenting
-Home Assistant entities as SuperLink sensors and sirens.
+Home Assistant entities as SuperLink sensors, sirens and a chime.
 
-Status: research. Nothing here has been verified against gateway hardware.
+Status: working against UniFi Protect on one home setup. Expect rough edges,
+and expect a Protect update to break it now and then. SuperBridge is not
+affiliated with or endorsed by Ubiquiti; it contains no Ubiquiti code or
+firmware.
+
+## Virtual devices
+
+| Protect device | Home Assistant sources |
+|---|---|
+| USL-Entry-US (entry sensor) | door/window contacts, covers (garage doors), tamper, battery |
+| USL-Motion-US | motion sensors |
+| USL-Environmental-US | leak sensors, temperature, humidity, illuminance |
+| USL-Smoke-US | smoke and CO sensors |
+| USL-Siren-US | HA sirens or switches, media players for the sound (per-speaker volume), lights for the strobe |
+| USL-GlassBreak-US | glass break sensors, plus motion and tamper |
+| UniFi Chime | media players that play Protect's ringtones, custom ones included |
+
+Map entities to devices in the admin UI (`http://<container>:8099`), then adopt
+the devices in Protect.
 
 - [Protocol notes](docs/protocol.md)
 - [Gateway capture runbook](docs/runbooks/gateway-capture.md): run it **before** plugging in a new gateway
@@ -23,6 +41,7 @@ Status: research. Nothing here has been verified against gateway hardware.
 | `superbridge-admin` | `admin_server.py` | admin web UI: HA entities to SuperBridge devices |
 | `superbridge-ws-listener` | `ws_listener.py 8381` | bridge-v2 RPC listener (TLS 8381) |
 | `superbridge-announce` | `announce.py` | discovery broadcast to the console every 10 s |
+| `superbridge-chime` | `chime.py` | virtual UniFi Chime (own MAC, adoption on 8080, ringtones served on 8098) |
 
 The gateway dials out to the console on 7442; nothing listens on 7442 locally.
 
@@ -102,12 +121,10 @@ Requirements: SSH enabled in UniFi OS (the NVR password is used once, inside the
 container, to copy `service.js`), and a static IP or DHCP reservation for the
 container, since Protect is told its address.
 
-## Plan
+## Not yet
 
-1. Spike: fake gateway discovered and adopted, one fake entry sensor opens and closes in Protect.
-2. Core bridge plus Home Assistant: entry and leak sensors.
-3. Web UI, packaging (Docker, LXC, HA add-on), more sensor types.
-4. Sirens, then chimes.
+- Packaging other than Proxmox LXC (Docker, Home Assistant add-on).
+- Glass break "When armed" against an armed Protect alarm system (untested).
 
 ## Loop prevention
 

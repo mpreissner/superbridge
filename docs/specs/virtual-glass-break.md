@@ -149,7 +149,7 @@ the same flow as the other st50h sensors.
 ## Version and rollout
 
 - Bump VERSION to 0.5.0, because this adds a new device type.
-- Deploy to pve and have the user run the deploy script for CT 135. CT 137
+- Deploy to the Proxmox host and have the user run the deploy script for CT 135. CT 137
   gets nothing until the user says it's baked.
 
 ## Test plan
