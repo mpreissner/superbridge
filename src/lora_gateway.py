@@ -231,6 +231,9 @@ PROP_SMOKE_ALARM_SILENCE = 28
 PROP_SMOKE_TROUBLE_SILENCE = 29
 PROP_SMOKE_TEST = 30
 PROP_LED_FEEDBACK_CONFIG = 32
+PROP_GLASS_BREAK_DETECTED = 33
+PROP_GLASS_BREAK_CLEAR = 34
+PROP_GLASS_BREAK_CONFIG = 35
 PROP_ALARM_SOUND_CONTROL = 36
 PROP_ALARM_SOUND_CONFIG = 37
 PROP_ALARM_LIGHT_CONTROL = 38
@@ -252,7 +255,9 @@ PROP_ALARM_LIGHT_CONFIG = 39
 #   AMBIENT_LIGHT value u16BE + flags (-> als); AMBIENT_LIGHT_CONFIG lo u16BE,
 #   hi u16BE, flags; BUTTON_PRESSED u32BE press instant (seconds; Protect
 #   drops a press whose instant is <= the last one it handled per channel);
-#   LED_FEEDBACK_CONFIG bit0 enabled.
+#   LED_FEEDBACK_CONFIG bit0 enabled. GLASS_BREAK_DETECTED bit0 detected;
+#   GLASS_BREAK_CLEAR bit0 clear, bit1 requestSupport (encode only);
+#   GLASS_BREAK_CONFIG enabled flags + sensitivity u8 (encode only).
 #   Siren: ALARM_SOUND_CONTROL flags + volume u8 + duration u32BE ms;
 #   ALARM_LIGHT_CONTROL flags + duration u32BE ms; ALARM_SOUND_CONFIG and
 #   ALARM_LIGHT_CONFIG are dynamic (size 0): [len u8][patternId u8][data]
@@ -266,7 +271,8 @@ PROPERTY_SIZES = {
     PROP_SMOKE_STATUS: 9, PROP_SMOKE_ALARM_SILENCE: 1,
     PROP_SMOKE_TROUBLE_SILENCE: 1, PROP_SMOKE_TEST: 1,
     PROP_AMBIENT_LIGHT: 3, PROP_AMBIENT_LIGHT_CONFIG: 5, PROP_BUTTON_PRESSED: 4,
-    PROP_LED_FEEDBACK_CONFIG: 1,
+    PROP_LED_FEEDBACK_CONFIG: 1, PROP_GLASS_BREAK_DETECTED: 1,
+    PROP_GLASS_BREAK_CLEAR: 1, PROP_GLASS_BREAK_CONFIG: 2,
     PROP_ALARM_SOUND_CONTROL: 6, PROP_ALARM_SOUND_CONFIG: 0,
     PROP_ALARM_LIGHT_CONTROL: 5, PROP_ALARM_LIGHT_CONFIG: 0,
 }
@@ -322,8 +328,17 @@ SENSOR_PROFILES = {
     44698: {"name": "USL-Siren-US", "product": "usl-siren",
             "props": {**dict.fromkeys(_COMMON, 1), **dict.fromkeys(SIREN_PROPS, 1)},
             "report": []},
+    # Glass break: latched alarm (glassBreakTriggeredAt) cleared from
+    # Protect with GLASS_BREAK_CLEAR. LED, mic level, device test and the
+    # audio-capture support transfer are left out: nothing to map them to.
+    44712: {"name": "USL-GlassBreak-US", "product": "usl-glassbreak",
+            "props": {**dict.fromkeys(_COMMON, 1), PROP_GLASS_BREAK_DETECTED: 1,
+                      PROP_GLASS_BREAK_CLEAR: 1, PROP_GLASS_BREAK_CONFIG: 1,
+                      PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1},
+            "report": [PROP_GLASS_BREAK_DETECTED, PROP_TAMPER_DETECTED]},
 }
 SIREN_SYSID = 44698
+GLASS_BREAK_SYSID = 44712
 DEFAULT_SYSID = 44692
 SMOKE_COMMAND_PROPS = (PROP_SMOKE_ALARM_SILENCE, PROP_SMOKE_TROUBLE_SILENCE, PROP_SMOKE_TEST)
 
@@ -504,6 +519,7 @@ CONFIG_OF = {
     PROP_MOTION_DETECTED: PROP_MOTION_CONFIG, PROP_LEAK_DETECTED: PROP_LEAK_CONFIG,
     PROP_TEMPERATURE: PROP_TEMPERATURE_CONFIG, PROP_HUMIDITY: PROP_HUMIDITY_CONFIG,
     PROP_AMBIENT_LIGHT: PROP_AMBIENT_LIGHT_CONFIG,
+    PROP_GLASS_BREAK_DETECTED: PROP_GLASS_BREAK_CONFIG,
 }
 READING_PROPS = (PROP_TEMPERATURE, PROP_HUMIDITY, PROP_AMBIENT_LIGHT)
 # Threshold configs: lo, hi, flags (bit0 sensor, bit1 lo, bit2 hi enabled);
@@ -581,6 +597,13 @@ def _default_property_value(mac, prop_id, channel=0):
         return struct.pack(">I", int(entry.get("motion_at", 0)) if on and entry.get("motion") else 0)
     if prop_id == PROP_MOTION_CONFIG:
         return bytes([0x01, int(entry.get("motion_sensitivity", 50))])
+    if prop_id == PROP_GLASS_BREAK_DETECTED:
+        # Latched until Protect sends GLASS_BREAK_CLEAR (see apply_sensor_fields).
+        return bytes([1 if on and entry.get("glass_break_latched") else 0])
+    if prop_id == PROP_GLASS_BREAK_CLEAR:
+        return bytes([0])
+    if prop_id == PROP_GLASS_BREAK_CONFIG:
+        return bytes([0x01, 50])  # enabled, sensitivity 50
     if prop_id == PROP_SMOKE_STATUS:
         return _smoke_status(entry)
     if prop_id in SMOKE_COMMAND_PROPS:
@@ -1036,8 +1059,19 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                         entry = _load_sensors().get(_norm_mac(mac), {})
                         stored = dict(entry.get("props", {}))
                         smoke = {}
+                        glass_cleared = False
                         for pid, ch, value in props:
-                            if pid in SMOKE_COMMAND_PROPS:
+                            if pid == PROP_GLASS_BREAK_CLEAR:
+                                # clearGlassBreak: a momentary command. Protect
+                                # then PROPERTY_REQUESTs GLASS_BREAK_DETECTED and
+                                # throws "not cleared" unless it reads 0, so the
+                                # clear wins even if HA is still on.
+                                if value[0] & 0x01:
+                                    glass_cleared = True
+                                if value[0] & 0x02:
+                                    log(f"  [{peer}] LORA: GLASS_BREAK_CLEAR requestSupport ignored "
+                                        f"(no audio capture)")
+                            elif pid in SMOKE_COMMAND_PROPS:
                                 on = bool(value[0] & 1)
                                 smoke[{PROP_SMOKE_ALARM_SILENCE: "alarm_silenced",
                                        PROP_SMOKE_TROUBLE_SILENCE: "trouble_hushed",
@@ -1045,7 +1079,12 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                             elif pid not in (PROP_ALARM_SOUND_CONTROL, PROP_ALARM_LIGHT_CONTROL):
                                 # Siren controls are momentary commands, not settings.
                                 stored[str(pid) if ch == 0 else f"{pid}.{ch}"] = value.hex()
-                        set_sensor_state(mac, props=stored, **smoke)
+                                if pid == PROP_GLASS_BREAK_CONFIG and not value[0] & 0x01:
+                                    # Disarmed (WHEN_ARMED): a deaf sensor drops
+                                    # its latch, so arming never fires a stale alarm.
+                                    glass_cleared = True
+                        latch = {"glass_break_latched": False} if glass_cleared else {}
+                        set_sensor_state(mac, props=stored, **smoke, **latch)
                         if (_sensor_sysid(mac) == SIREN_SYSID and sensor_online(mac)
                                 and any(p[0] in SIREN_PROPS for p in props)):
                             dev = ha_link.linked_device(mac)
@@ -1054,7 +1093,11 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                                              volumes=dev.get("volumes") if dev else None,
                                              colors=dev.get("colors") if dev else None,
                                              intervals=dev.get("intervals") if dev else None)
-                        echo = [p for p in props if p[0] not in SMOKE_COMMAND_PROPS]
+                        echo = [p for p in props if p[0] not in SMOKE_COMMAND_PROPS
+                                and p[0] != PROP_GLASS_BREAK_CLEAR]
+                        if any(p[0] == PROP_GLASS_BREAK_CLEAR for p in props):
+                            echo.append((PROP_GLASS_BREAK_DETECTED, 0,
+                                         _default_property_value(mac, PROP_GLASS_BREAK_DETECTED)))
                         if smoke:
                             echo.append((PROP_SMOKE_STATUS, 0, _default_property_value(mac, PROP_SMOKE_STATUS)))
                         if smoke.get("smoke_testing"):
@@ -1348,7 +1391,7 @@ CONTROL_FIELDS = {
     "motion": bool, "leak": bool, "leak_ext": bool, "temp": float, "humidity": int,
     "smoke": bool, "co": bool, "smoke_value": int, "co_value": int,
     "smoke_fault": bool, "co_fault": bool, "smoke_clean": bool, "smoke_eol": bool,
-    "light": int, "button": bool,
+    "light": int, "button": bool, "glass_break": bool,
 }
 SMOKE_TEST_SECONDS = 15
 
@@ -1369,6 +1412,12 @@ def apply_sensor_fields(mac, fields):
         push = [PROP_BUTTON_PRESSED]
     if fields.get("motion") and not entry.get("motion"):
         fields["motion_at"] = int(time.time())
+    if (fields.get("glass_break") and entry.get("glass_break") is False
+            and _detection_enabled(entry, PROP_GLASS_BREAK_DETECTED)):
+        # An off -> on edge while enabled latches the alarm until Protect
+        # clears it. A first reading (no previous value) never latches, nor
+        # does one while Protect has detection off (disarmed, WHEN_ARMED).
+        fields["glass_break_latched"] = True
     if ("smoke" in fields or "co" in fields) and not (
             fields.get("smoke", entry.get("smoke")) or fields.get("co", entry.get("co"))):
         fields["alarm_silenced"] = False

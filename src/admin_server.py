@@ -156,10 +156,17 @@ SUPERLINK_TEMPLATES = {
     "glass_break": {
         "label": "Glass Break Sensor",
         "roles": {
-            "primary": {"label": "Vibration/glass break detected", "required": True,
-                        "match": [("binary_sensor", {"vibration", "sound"})]},
+            # Glass break integrations report as sound, vibration, safety or
+            # tamper binary sensors; ones named for glass are listed first.
+            "primary": {"label": "Glass break detected", "required": True,
+                        "match": [("binary_sensor", {"sound", "vibration", "safety", "tamper"})],
+                        "prefer": (None, {"glass", "glassbreak"})},
+            "tamper": {"label": "Tamper", "required": False,
+                       "match": [("binary_sensor", {"tamper"})]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
+            "battery_low": {"label": "Battery low", "required": False,
+                            "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
         },
