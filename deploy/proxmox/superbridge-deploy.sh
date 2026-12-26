@@ -727,6 +727,7 @@ network_notes() {
     say "  - from the NVR to this container: TCP 443, 8080, 8381, 8571 and UDP 10001 (same VLAN: nothing to do)"
     [[ -n ${HA_URL:-} ]] && say "  - to Home Assistant: $HA_URL"
     say "  - from Home Assistant's speakers to this container: TCP 8098 (virtual chime ringtones)"
+    say "  - from Home Assistant's speakers to this container: TCP 8097 (virtual siren audio)"
     say "  - from your admin machine to this container: TCP 8099 (admin UI)"
     say "  - to the internet (optional): HTTPS to fw-update.ui.com, the sensor firmware catalogue"
     say ""

@@ -31,6 +31,7 @@ PLATFORMS = {
     "usl-motion": "st50h",
     "usl-environmental": "st50h",
     "usl-smoke": "st50h",
+    "usl-siren": "st50h",
     "up-chime": "esp32-d0wd",
 }
 PRODUCTS = tuple(PLATFORMS)

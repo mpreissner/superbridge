@@ -128,6 +128,40 @@ def _save_state(ids):
     os.replace(tmp, STATE_FILE)
 
 
+def _connect(cfg):
+    """An authenticated websocket to HA."""
+    ws = _WS(cfg["base_url"])
+    try:
+        if ws.recv().get("type") != "auth_required":
+            raise ConnectionError("unexpected HA greeting")
+        ws.send({"type": "auth", "access_token": cfg["token"]})
+        if ws.recv().get("type") != "auth_ok":
+            raise PermissionError("HA auth failed")
+    except Exception:
+        ws.close()
+        raise
+    return ws
+
+
+def entity_display(cfg):
+    """{entity_id: {"category": "config" | "diagnostic" | None, "platform":
+    integration, "hidden": bool}} for every registered entity, from the
+    compact registry listing HA's own frontend uses."""
+    ws = _connect(cfg)
+    try:
+        ws.send({"id": 1, "type": "config/entity_registry/list_for_display"})
+        r = ws.recv()
+    finally:
+        ws.close()
+    if not r.get("success"):
+        raise RuntimeError(f"entity_registry/list_for_display failed: {r.get('error')}")
+    names = {str(k): v for k, v in (r["result"].get("entity_categories") or {}).items()}
+    return {e["ei"]: {"category": None if e.get("ec") is None else names.get(str(e["ec"]), "config"),
+                      "platform": e.get("pl", ""),
+                      "hidden": bool(e.get("hb"))}
+            for e in r["result"].get("entities", []) if e.get("ei")}
+
+
 def disable_once(log):
     """One pass: disable matching devices not handled before. Returns the
     list of (device_id, mac) disabled in this pass."""
@@ -140,13 +174,8 @@ def disable_once(log):
     # adoption is still a copy of HA's own speakers.
     macs.add(_mac_colons(sb_config.chime_mac()))
     handled = _load_state()
-    ws = _WS(cfg["base_url"])
+    ws = _connect(cfg)
     try:
-        if ws.recv().get("type") != "auth_required":
-            raise ConnectionError("unexpected HA greeting")
-        ws.send({"type": "auth", "access_token": cfg["token"]})
-        if ws.recv().get("type") != "auth_ok":
-            raise PermissionError("HA auth failed")
         ws.send({"id": 1, "type": "config/device_registry/list"})
         r = ws.recv()
         if not r.get("success"):

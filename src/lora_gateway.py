@@ -100,6 +100,7 @@ import bridge_handshake
 import fw_catalog
 import ha_link
 import ha_registry
+import siren
 
 # === LoRa application-layer message codec, ground-truthed from service.js
 # module 70666 (encodeMessage/decodeMessage). Header is always
@@ -230,6 +231,10 @@ PROP_SMOKE_ALARM_SILENCE = 28
 PROP_SMOKE_TROUBLE_SILENCE = 29
 PROP_SMOKE_TEST = 30
 PROP_LED_FEEDBACK_CONFIG = 32
+PROP_ALARM_SOUND_CONTROL = 36
+PROP_ALARM_SOUND_CONFIG = 37
+PROP_ALARM_LIGHT_CONTROL = 38
+PROP_ALARM_LIGHT_CONFIG = 39
 
 # Value sizes, from module 192795's decoders (assert e.length) and, for the
 # set-only properties with no decoder, its encoders (Buffer.alloc):
@@ -248,6 +253,10 @@ PROP_LED_FEEDBACK_CONFIG = 32
 #   hi u16BE, flags; BUTTON_PRESSED u32BE press instant (seconds; Protect
 #   drops a press whose instant is <= the last one it handled per channel);
 #   LED_FEEDBACK_CONFIG bit0 enabled.
+#   Siren: ALARM_SOUND_CONTROL flags + volume u8 + duration u32BE ms;
+#   ALARM_LIGHT_CONTROL flags + duration u32BE ms; ALARM_SOUND_CONFIG and
+#   ALARM_LIGHT_CONFIG are dynamic (size 0): [len u8][patternId u8][data]
+#   on the wire, RTTTL text / 12-byte light states.
 PROPERTY_SIZES = {
     PROP_UPTIME: 4, PROP_BATTERY: 4, PROP_LEAK_DETECTED: 1, PROP_LEAK_CONFIG: 1,
     PROP_TEMPERATURE: 3, PROP_TEMPERATURE_CONFIG: 5, PROP_HUMIDITY: 2,
@@ -258,7 +267,11 @@ PROPERTY_SIZES = {
     PROP_SMOKE_TROUBLE_SILENCE: 1, PROP_SMOKE_TEST: 1,
     PROP_AMBIENT_LIGHT: 3, PROP_AMBIENT_LIGHT_CONFIG: 5, PROP_BUTTON_PRESSED: 4,
     PROP_LED_FEEDBACK_CONFIG: 1,
+    PROP_ALARM_SOUND_CONTROL: 6, PROP_ALARM_SOUND_CONFIG: 0,
+    PROP_ALARM_LIGHT_CONTROL: 5, PROP_ALARM_LIGHT_CONFIG: 0,
 }
+SIREN_PROPS = (PROP_ALARM_SOUND_CONTROL, PROP_ALARM_SOUND_CONFIG,
+               PROP_ALARM_LIGHT_CONTROL, PROP_ALARM_LIGHT_CONFIG)
 
 # Messages every simulated sensor accepts as downlinks, per the MessageId
 # enum in module 70666: PING_REQUEST, REBOOT, FACTORY_RESET, LOCATE,
@@ -304,7 +317,13 @@ SENSOR_PROFILES = {
                       PROP_SMOKE_ALARM_SILENCE: 1, PROP_SMOKE_TROUBLE_SILENCE: 1,
                       PROP_SMOKE_TEST: 1, PROP_TAMPER_DETECTED: 1, PROP_TAMPER_CONFIG: 1},
             "report": [PROP_SMOKE_STATUS, PROP_TAMPER_DETECTED]},
+    # Siren: sound + light, driven by Protect's PROPERTY_SETs (siren.py).
+    # Mains powered; ALARM_INPUT (43/44) left out, there is nothing to map.
+    44698: {"name": "USL-Siren-US", "product": "usl-siren",
+            "props": {**dict.fromkeys(_COMMON, 1), **dict.fromkeys(SIREN_PROPS, 1)},
+            "report": []},
 }
+SIREN_SYSID = 44698
 DEFAULT_SYSID = 44692
 SMOKE_COMMAND_PROPS = (PROP_SMOKE_ALARM_SILENCE, PROP_SMOKE_TROUBLE_SILENCE, PROP_SMOKE_TEST)
 
@@ -575,6 +594,8 @@ def _default_property_value(mac, prop_id, channel=0):
         return struct.pack(">I", up)
     if prop_id == PROP_BATTERY:
         # charge %, voltage mV u16BE, flags (bit0 low, bit1 plugged, bit2 charging)
+        if _sensor_sysid(mac) == SIREN_SYSID:
+            return struct.pack(">BHB", 100, 3000, 0x02)  # mains: plugged in
         pct = max(0, min(100, int(entry.get("battery", 100))))
         return struct.pack(">BHB", pct, 3000, 1 if _battery_low(entry) else 0)
     if prop_id == PROP_REPORT_INTERVAL:
@@ -596,6 +617,10 @@ def _default_property_value(mac, prop_id, channel=0):
         return struct.pack(">I", int(entry.get("button_at", 0)))
     if prop_id == PROP_LED_FEEDBACK_CONFIG:
         return bytes([0x01])
+    if prop_id in (PROP_ALARM_SOUND_CONTROL, PROP_ALARM_LIGHT_CONTROL):
+        return bytes(PROPERTY_SIZES[prop_id])  # off
+    if prop_id in (PROP_ALARM_SOUND_CONFIG, PROP_ALARM_LIGHT_CONFIG):
+        return bytes([0])  # pattern EMPTY
     return None
 
 
@@ -623,7 +648,12 @@ def decode_properties(payload: bytes):
 def encode_property_report(message_tag: int, props) -> bytes:
     body = b""
     for pid, ch, value in props:
-        assert len(value) == PROPERTY_SIZES[pid], (pid, value)
+        size = PROPERTY_SIZES[pid]
+        if size == 0:  # dynamic: length-prefixed
+            assert len(value) <= 237, (pid, value)
+            body += bytes([pid, ch, len(value)]) + value
+            continue
+        assert len(value) == size, (pid, value)
         body += bytes([pid, ch]) + value
     return bytes([MSG_PROPERTY_REPORT, message_tag]) + body
 
@@ -965,6 +995,7 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                     # expectDeviceResponse:false, then disconnects the device.
                     log(f"  [{peer}] LORA: FACTORY_RESET tag={msg_tag} -> sensor unadopted")
                     set_sensor_state(params.get("mac"), adopted=False, pending=False)
+                    siren.stop(_norm_mac(params.get("mac")))
                 elif msg_id in (MSG_FIRMWARE_UPDATE_START, MSG_FIRMWARE_CHUNK_RESPONSE):
                     resp = handle_firmware_message(params.get("mac"), msg_id, msg_tag, raw[2:])
                     sendmessage_reply_event = {
@@ -1011,9 +1042,18 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                                 smoke[{PROP_SMOKE_ALARM_SILENCE: "alarm_silenced",
                                        PROP_SMOKE_TROUBLE_SILENCE: "trouble_hushed",
                                        PROP_SMOKE_TEST: "smoke_testing"}[pid]] = on
-                            else:
+                            elif pid not in (PROP_ALARM_SOUND_CONTROL, PROP_ALARM_LIGHT_CONTROL):
+                                # Siren controls are momentary commands, not settings.
                                 stored[str(pid) if ch == 0 else f"{pid}.{ch}"] = value.hex()
                         set_sensor_state(mac, props=stored, **smoke)
+                        if (_sensor_sysid(mac) == SIREN_SYSID and sensor_online(mac)
+                                and any(p[0] in SIREN_PROPS for p in props)):
+                            dev = ha_link.linked_device(mac)
+                            siren.handle_set(_norm_mac(mac), dev["roles"] if dev else {},
+                                             props, stored,
+                                             volumes=dev.get("volumes") if dev else None,
+                                             colors=dev.get("colors") if dev else None,
+                                             intervals=dev.get("intervals") if dev else None)
                         echo = [p for p in props if p[0] not in SMOKE_COMMAND_PROPS]
                         if smoke:
                             echo.append((PROP_SMOKE_STATUS, 0, _default_property_value(mac, PROP_SMOKE_STATUS)))
@@ -1586,6 +1626,7 @@ def main():
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
     # Protect's HA integration re-imports adopted sensors; disable those copies.
     ha_registry.start(log)
+    siren.start(log)
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((BIND_HOST, BIND_PORT))

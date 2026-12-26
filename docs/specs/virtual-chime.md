@@ -258,7 +258,7 @@ The existing **Chime** template in admin_server becomes a real feature:
 - **No Ubiquiti audio ships with SuperBridge.** Protect pushes the built-in
   ringtones itself, so there is no install-time copy from the NVR.
 - The old `chime` entry in `SUPERLINK_TEMPLATES` is removed, so it can't be
-  published as a sensor. The `siren` entry stays as it is (out of scope).
+  published as a sensor. The `siren` entry is reworked in [virtual-siren.md](virtual-siren.md).
 
 ### Install and deploy
 
