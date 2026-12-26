@@ -1,9 +1,11 @@
 """Disables the Home Assistant devices that the UniFi Protect integration
-creates for SuperBridge's virtual sensors.
+creates for SuperBridge's virtual sensors and virtual chime.
 
 Each published sensor is built from HA entities. Once Protect adopts it, the
 Protect integration adds it back to HA as a "USL Entry" device, which
-duplicates entities HA already has. This module finds those devices and
+duplicates entities HA already has. The virtual chime (chime.py) plays on HA
+media players, and Protect's HA integration adds it back as a "Smart PoE
+Chime" device; that copy is disabled the same way. This module finds those devices and
 disables them (disabled_by "user"), which also disables their entities.
 
 The device registry is only reachable over HA's WebSocket API
@@ -11,7 +13,8 @@ The device registry is only reachable over HA's WebSocket API
 has no websocket library, so a minimal stdlib client is used.
 
 A device is disabled only if all of these hold:
-  - one of its connections is ("mac", <MAC of a published or test sensor>)
+  - one of its connections is ("mac", <MAC of a published or test sensor,
+    or of the virtual chime>)
   - its manufacturer is Ubiquiti
   - it has not been disabled by this module before (STATE_FILE).
 The last check means a device you re-enable by hand stays enabled.
@@ -28,6 +31,7 @@ import time
 from urllib.parse import urlparse
 
 import ha_link
+import sb_config
 
 STATE_FILE = "/opt/superbridge/ha_disabled_devices.json"
 CHECK_SECONDS = 60
@@ -131,8 +135,10 @@ def disable_once(log):
     if not cfg.get("base_url") or not cfg.get("token"):
         return []
     macs = {_mac_colons(d["mac"]) for d in ha_link.linked_devices() + ha_link.test_sensors()}
-    if not macs:
-        return []
+    # The chime's MAC is fixed per install, so it is matched whether or not
+    # the chime is enabled right now: a device left over from an earlier
+    # adoption is still a copy of HA's own speakers.
+    macs.add(_mac_colons(sb_config.chime_mac()))
     handled = _load_state()
     ws = _WS(cfg["base_url"])
     try:

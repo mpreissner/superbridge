@@ -1,0 +1,18 @@
+[Unit]
+Description=SuperBridge virtual UniFi Chime (Protect ring -> HA media players)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/superbridge/superbridge.env
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/chime.py
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/opt/superbridge/chime.log
+StandardError=append:/opt/superbridge/chime.log
+
+[Install]
+WantedBy=multi-user.target

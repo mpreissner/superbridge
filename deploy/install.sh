@@ -35,7 +35,7 @@ APP=/opt/superbridge
 ETC=/etc/superbridge
 ENV_FILE=$ETC/superbridge.env
 ANSWERS=/root/.superbridge-install.env
-UNITS=(admin announce discovery https lora ws-listener ws)
+UNITS=(admin announce chime discovery https lora ws-listener ws)
 BUNDLE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE_JS=""
 HEALTH_RC=0
@@ -97,8 +97,8 @@ install_packages() {
     fi
 }
 
-# Sensor firmware catalogue (src/fw_catalog.py): md5 -> version of each USL
-# image, so a completed OTA can be named without the internet.
+# Firmware catalogue (src/fw_catalog.py): md5 -> version of each USL sensor and
+# UP Chime image, so a completed OTA can be named without the internet.
 fus_reachable() { timeout 4 bash -c 'exec 3<>/dev/tcp/fw-update.ui.com/443' 2>/dev/null; }
 
 refresh_catalog() {  # [optional]: skip quietly when unreachable, never fail

@@ -33,14 +33,20 @@ import json
 import os
 import re
 import html
+import subprocess
+import threading
 import uuid
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
 
+import sb_config
+
 HA_CONFIG_FILE = "/opt/superbridge/ha_config.json"
 ENTITY_MAP_FILE = "/opt/superbridge/entity_map.json"
+CHIME_CONFIG_FILE = "/opt/superbridge/chime.json"
+CHIME_STATE_FILE = "/opt/superbridge/chime_state.json"
 PORT = 8099
 
 # Sentinel role value meaning "no HA entity backs this slot - synthesize a
@@ -50,7 +56,8 @@ SYNTHETIC = "__synthetic__"
 
 # Each SuperLink device type's role slots. "match" lists (ha_domain, device_classes)
 # pairs an HA entity must satisfy to fill that role; device_classes=None means any
-# device_class in that domain qualifies (e.g. a media_player for chime/siren).
+# device_class in that domain qualifies (e.g. a media_player for a siren).
+# The chime is not a SuperLink sensor: it has its own page (/chime, chime.json).
 SUPERLINK_TEMPLATES = {
     "door_window": {
         "label": "Entry Sensor (door/window)",
@@ -154,13 +161,6 @@ SUPERLINK_TEMPLATES = {
                         "match": [("sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
-        },
-    },
-    "chime": {
-        "label": "Chime (via smart speaker)",
-        "roles": {
-            "primary": {"label": "Playback device", "required": True,
-                        "match": [("media_player", None)]},
         },
     },
     "siren": {
@@ -460,6 +460,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, body, status=200, content_type="text/html; charset=utf-8"):
+        if isinstance(body, str) and content_type.startswith("text/html"):
+            # Several containers may each run a chime: the admin-only name in
+            # the tab title tells their admin pages apart.
+            name = chime_display_name()
+            if name:
+                body = body.replace("<title>SuperBridge Admin</title>",
+                                    f"<title>SuperBridge Admin · {html.escape(name)}</title>", 1)
         body = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -473,7 +480,10 @@ class Handler(BaseHTTPRequestHandler):
     def _read_form(self):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length).decode("utf-8")
-        return {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        # Multi-valued fields (the chime's media player multi-selects) are
+        # kept whole here; the plain dict below keeps the first value.
+        self.form_multi = urllib.parse.parse_qs(raw, keep_blank_values=True)
+        return {k: v[0] for k, v in self.form_multi.items()}
 
     def redirect(self, location):
         self.send_response(303)
@@ -493,6 +503,8 @@ class Handler(BaseHTTPRequestHandler):
             self.api_roles(query)
         elif parsed.path == "/api/candidates":
             self.api_candidates(query)
+        elif parsed.path == "/chime":
+            self.page_chime(query)
         else:
             self._send("Not found", 404)
 
@@ -510,6 +522,10 @@ class Handler(BaseHTTPRequestHandler):
             devices = [d for d in load_devices() if d["id"] != form.get("device_id")]
             save_devices(devices)
             self.redirect("/devices")
+        elif parsed.path == "/chime/save":
+            self.chime_save(form)
+        elif parsed.path == "/chime/test":
+            self.chime_test(form)
         elif parsed.path == "/devices/rename":
             devices = load_devices()
             for d in devices:
@@ -598,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 status_html = f'<p class="err">Connection failed: {html.escape(str(e))}</p>'
         body = PAGE_HEAD + f"""
-<nav><a href="/" class="active">Settings</a><a href="/devices">Devices</a><a href="/entities">All entities</a></nav>
+<nav><a href="/" class="active">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
 <h1>SuperBridge &rarr; Home Assistant</h1>
 <h2>Connection</h2>
 {status_html}
@@ -622,7 +638,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             states = fetch_ha_states(cfg)
         except Exception as e:
-            self._send(PAGE_HEAD + '<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/entities" class="active">All entities</a></nav>' + f'<p class="err">Could not fetch entities: {html.escape(str(e))}</p>' + PAGE_FOOT)
+            self._send(PAGE_HEAD + '<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>' + f'<p class="err">Could not fetch entities: {html.escape(str(e))}</p>' + PAGE_FOOT)
             return
 
         devices = load_devices()
@@ -663,7 +679,7 @@ class Handler(BaseHTTPRequestHandler):
             domain_opts.append(f'<option value="{d}" {sel}>{d}</option>')
 
         body = PAGE_HEAD + f"""
-<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/entities" class="active">All entities</a></nav>
+<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime">Chime</a><a href="/entities" class="active">All entities</a></nav>
 <h1>All SuperLink-mappable entities</h1>
 <p class="counts">{total_seen} of {len(states)} entities can fill some SuperLink role; the rest (almanac, backup, voltage/energy
 sensors, etc.) are hidden. This is a reference list - go to <a href="/devices">Devices</a> to actually assign entities to a
@@ -685,7 +701,10 @@ device; each device's own "Desired entity not shown here" search covers this sam
         type_opts = "".join(f'<option value="{code}">{html.escape(t["label"])}</option>' for code, t in SUPERLINK_TEMPLATES.items())
         cards = []
         for d in devices:
-            tmpl = SUPERLINK_TEMPLATES[d["superlink_type"]]
+            tmpl = SUPERLINK_TEMPLATES.get(d.get("superlink_type"))
+            if tmpl is None:
+                # e.g. the retired "chime" template: the chime has its own page now
+                continue
             role_rows = []
             for role_key, role in tmpl["roles"].items():
                 entity_id = d["roles"].get(role_key)
@@ -841,7 +860,7 @@ document.addEventListener('DOMContentLoaded', function(){
 </script>"""
 
         body = PAGE_HEAD + f"""
-<nav><a href="/">Settings</a><a href="/devices" class="active">Devices</a><a href="/entities">All entities</a></nav>
+<nav><a href="/">Settings</a><a href="/devices" class="active">Devices</a><a href="/chime">Chime</a><a href="/entities">All entities</a></nav>
 <h1>Virtual SuperLink devices</h1>
 <p>Create a device, name it, and pick its type - candidate HA entities for each role slot are ranked by how well
 they match the device's name. If the right entity isn't ranked near the top, check "Desired entity not shown here"
@@ -870,6 +889,189 @@ to search the full list of entities that could fill that role.</p>
 {script}
 """ + PAGE_FOOT
         self._send(body)
+
+    # --- virtual chime ---
+
+    def chime_save(self, form):
+        old = load_chime_config()
+        cfg = {"name": form.get("name", "").strip()[:CHIME_NAME_MAX],
+               "enabled": form.get("enabled") == "1",
+               "apply_volume": form.get("apply_volume") == "1",
+               "media_players": [p for p in self.form_multi.get("players", []) if p]}
+        _save_json(CHIME_CONFIG_FILE, cfg)
+        # The enabled flag gates the connection to Protect; speakers and volume
+        # are read on every ring, the name is the admin's only, and Protect owns
+        # the ringtone list.
+        if bool(old.get("enabled")) != cfg["enabled"]:
+            restart_chime_service()
+        self.redirect("/chime?saved=1")
+
+    def chime_test(self, form):
+        try:
+            track_no = int(form.get("track_no", "0"))
+        except ValueError:
+            self._send_json({"ok": False, "error": "bad track"}, status=400)
+            return
+        try:
+            import chime  # deferred: needs the gateway env, only on the CT
+        except Exception as e:
+            self._send_json({"ok": False, "error": f"chime module unavailable: {e}"}, status=500)
+            return
+        threading.Thread(target=chime.play_track, args=(track_no,),
+                         kwargs={"repeat": 1}, daemon=True).start()
+        self._send_json({"ok": True})
+
+    def page_chime(self, query):
+        cfg = load_chime_config()
+        state = _load_json(CHIME_STATE_FILE, {})
+        players = []
+        err = ""
+        try:
+            states = fetch_ha_states(load_ha_config())
+            players = sorted((s["entity_id"], s.get("attributes", {}).get("friendly_name") or s["entity_id"])
+                             for s in states if s["entity_id"].startswith("media_player."))
+        except Exception as e:
+            err = f'<p class="err">Could not fetch media players from HA: {html.escape(str(e))}</p>'
+        chosen = set(chime_config_players(cfg))
+        known = {eid for eid, _ in players}
+        choices = [(eid, f"{fn} ({eid})", eid in chosen, fn) for eid, fn in players]
+        choices += [(eid, f"{eid} (not in HA)", True, eid) for eid in sorted(chosen - known)]
+        opts = "".join(
+            f'<label class="opt"><input type="checkbox" name="players" value="{html.escape(eid)}"'
+            f' data-label="{html.escape(short)}"{" checked" if on else ""}> {html.escape(text)}</label>'
+            for eid, text, on, short in choices) or '<span class="hint">No media players in HA.</span>'
+        picked = [short for _, _, on, short in choices if on]
+        summary = (", ".join(picked) if len(picked) <= 2 else f"{len(picked)} speakers selected") \
+            if picked else "No speakers selected"
+        name = str(cfg.get("name") or "")
+        rows = []
+        for n, e in load_chime_ringtones():
+            kb = f"{int(e.get('size', 0)) / 1024:.0f} KB" if e.get("size") else ""
+            rows.append(f"""<tr>
+<td class="mono">{n}</td><td>{html.escape(str(e.get('name', '')))}</td>
+<td>{kb}</td><td class="mono">{html.escape(str(e.get('received_at', '')))}</td>
+<td><button class="btn small" type="button" onclick="testTrack({n}, this)">Test</button></td></tr>""")
+        if not rows:
+            rows.append('<tr><td colspan="5" class="hint">None yet. Protect pushes its ringtones '
+                        'shortly after the adopted chime connects.</td></tr>')
+        status = ('<span class="pill published">Adopted</span>' if state.get("adopted")
+                  else '<span class="pill draft">Not adopted</span>')
+        fw = html.escape(sb_config.chime_fw_version(CHIME_STATE_FILE))
+        fw_note = (f' (updated {html.escape(str(state["fw_updated_at"]))})'
+                   if state.get("fw_updated_at") else "")
+        saved = '<p class="ok">Saved.</p>' if query.get("saved") else ""
+        body = PAGE_HEAD + f"""
+<nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
+<h1>{html.escape(name) if name else "Virtual chime"} {status}</h1>
+<p>Presents a UniFi <b>Smart PoE Chime</b> to Protect. Adopt it in Protect, pair it with a doorbell,
+and pick the doorbell's ringtone there. Protect copies its ringtones (the built-in ones and any you upload)
+to the chime, and doorbell rings and the play button on the chime's settings in Protect play the chosen
+one on the speakers below. Removing the chime in Protect factory-resets it, and it is offered for adoption again.</p>
+<p class="hint">Firmware {fw}{fw_note}. Protect's firmware updates are simulated: the version is named
+by the image md5 from the firmware catalogue, then the chime reconnects reporting it.</p>
+{err}{saved}
+<style>
+details.multi{{position:relative;max-width:480px}}
+details.multi summary{{list-style:none;cursor:pointer;padding:.5rem .65rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:.9rem}}
+details.multi summary::-webkit-details-marker{{display:none}}
+details.multi summary::after{{content:"\\25BE";float:right;color:var(--text-faint)}}
+details.multi[open] summary{{border-color:var(--accent)}}
+details.multi .menu{{position:absolute;z-index:10;left:0;right:0;margin-top:.25rem;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 18px rgba(16,24,40,.12);padding:.3rem 0}}
+details.multi label.opt{{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}}
+details.multi label.opt:hover{{background:var(--accent-soft)}}
+</style>
+<form method="post" action="/chime/save" class="card">
+  <label for="chime-name"><b>Name</b></label>
+  <input type="text" id="chime-name" name="name" maxlength="{CHIME_NAME_MAX}" value="{html.escape(name)}"
+    placeholder="e.g. Front door chime" style="max-width:480px">
+  <span class="hint">Shown only here and in the browser tab, to tell this container's chime apart from others.
+  Protect keeps its own name for the device.</span>
+  <label class="inline"><input type="checkbox" name="enabled" value="1"{" checked" if cfg.get("enabled") else ""}>
+    Enabled (advertise the chime to Protect)</label>
+  <label class="inline"><input type="checkbox" name="apply_volume" value="1"{" checked" if cfg.get("apply_volume") else ""}>
+    Apply Protect's ring volume to the speakers (restored after the ring)</label>
+  <h2>Speakers</h2>
+  <details class="multi" id="players">
+    <summary>{html.escape(summary)}</summary>
+    <div class="menu">{opts}</div>
+  </details>
+  <span class="hint">Home Assistant media players that play the chime; tick as many as you like.
+  They fetch the ringtone from this container over HTTP on port {CHIME_RINGTONE_PORT}.</span>
+  <p><button class="btn" type="submit">Save</button></p>
+</form>
+<div class="card">
+  <h2>Ringtones from Protect</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>Track</th><th>Name</th><th>Size</th><th>Received</th><th></th></tr></thead>
+    <tbody>{''.join(rows)}</tbody>
+  </table></div>
+</div>
+<script>
+(function(){{
+  var d = document.getElementById('players');
+  if (!d) return;
+  var sum = d.querySelector('summary');
+  d.addEventListener('change', function(){{
+    var on = Array.prototype.map.call(d.querySelectorAll('input:checked'), function(i){{ return i.dataset.label; }});
+    sum.textContent = !on.length ? 'No speakers selected'
+      : (on.length <= 2 ? on.join(', ') : on.length + ' speakers selected');
+  }});
+  document.addEventListener('click', function(e){{ if (d.open && !d.contains(e.target)) d.open = false; }});
+}})();
+function testTrack(n, btn){{
+  btn.disabled = true;
+  fetch('/chime/test', {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}}, body:'track_no='+n}})
+    .then(function(r){{ return r.json(); }})
+    .then(function(j){{ btn.textContent = j.ok ? 'Playing' : ('Failed: ' + (j.error||'')); }})
+    .finally(function(){{ setTimeout(function(){{ btn.disabled=false; btn.textContent='Test'; }}, 3000); }});
+}}
+</script>
+""" + PAGE_FOOT
+        self._send(body)
+
+
+CHIME_RINGTONE_DIR = "/opt/superbridge/ringtones"
+CHIME_RINGTONE_PORT = 8098
+
+
+CHIME_NAME_MAX = 64
+
+
+def load_chime_config():
+    return _load_json(CHIME_CONFIG_FILE, {"enabled": False, "apply_volume": False, "media_players": []})
+
+
+def chime_display_name():
+    cfg = load_chime_config()
+    return str(cfg.get("name") or "").strip() if isinstance(cfg, dict) else ""
+
+
+def chime_config_players(cfg):
+    """Speakers from chime.json: top-level media_players, or (older files) the
+    union of the per-track lists."""
+    if "media_players" in cfg:
+        return [p for p in cfg.get("media_players") or [] if p]
+    out = []
+    for t in cfg.get("tracks", []):
+        players = t.get("media_players")
+        if players is None:
+            players = [t["media_player"]] if t.get("media_player") else []
+        out += [p for p in players if p and p not in out]
+    return out
+
+
+def load_chime_ringtones():
+    """[(track_no, entry)] for ringtones Protect has pushed that are on disk."""
+    index = _load_json(os.path.join(CHIME_RINGTONE_DIR, "index.json"), {})
+    out = []
+    for k, e in index.items():
+        if k.isdigit() and os.path.exists(os.path.join(CHIME_RINGTONE_DIR, f"{k}.mp3")):
+            out.append((int(k), e))
+    return sorted(out)
+
+
+def restart_chime_service():
+    subprocess.Popen(["systemctl", "restart", "superbridge-chime.service"], start_new_session=True)
 
 
 def main():
