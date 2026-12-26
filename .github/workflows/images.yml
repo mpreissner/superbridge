@@ -34,6 +34,16 @@ jobs:
           context: .
           platforms: linux/amd64
           push: false
+          load: true
+          tags: superbridge:ci
+      - name: No Ubiquiti files in the image
+        run: |
+          found=$(docker run --rm --entrypoint sh superbridge:ci -c \
+            'for d in /app /data /opt /etc/superbridge; do [ -d "$d" ] || continue
+               find "$d" \( -name "mod*.js" -o -name service.js -o -name protect_js.json -o -name "*.pem" \)
+             done')
+          if [ -n "$found" ]; then echo "Forbidden files in image:"; echo "$found"; exit 1; fi
+          echo "clean"
 
   release:
     # Which tag to build: the pushed one, or the latest release for the
