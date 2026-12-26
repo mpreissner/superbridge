@@ -7,8 +7,9 @@
 # Assistant runs on the same host, use compose.macvlan-ha-local.yml instead.
 services:
   superbridge:
-    build: ../..
-    image: superbridge:local
+    image: ghcr.io/mpreissner/superbridge:latest
+    # To run this checkout's code instead: comment out image, uncomment build.
+    # build: ../..
     container_name: superbridge
     restart: unless-stopped
     env_file: superbridge.env
