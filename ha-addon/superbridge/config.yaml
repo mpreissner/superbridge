@@ -1,5 +1,5 @@
 name: SuperBridge
-version: "0.5.4"
+version: "0.6.0"
 slug: superbridge
 description: Virtual UniFi SuperLink gateway, sirens and chime for UniFi Protect
 url: https://github.com/mpreissner/superbridge
