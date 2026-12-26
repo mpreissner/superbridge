@@ -24,6 +24,7 @@ LOG="$LOG_DIR/$TS.log"
 LOCAL_NODE="$(hostname -s)"
 RELEASES_API=https://api.github.com/repos/mpreissner/superbridge/releases/latest
 RELEASES_URL=https://github.com/mpreissner/superbridge/releases
+TARBALL_URL=https://github.com/mpreissner/superbridge/archive/refs/tags
 LATEST_VERSION=""  # newest published release, if GitHub answered
 
 # State used by the failure handler.
@@ -326,10 +327,26 @@ check_for_release() {
 
     say ""
     # REPO must be the checkout's top, not a copy that happens to sit in some other repo.
-    if [[ $(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null) != "$REPO" ]]; then
-        say "SuperBridge $LATEST_VERSION is available (this copy is $SB_VERSION): $RELEASES_URL"
-        return 0
+    if [[ $(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null) == "$REPO" ]]; then
+        switch_checkout
+    elif [[ -e $REPO/.git ]]; then
+        # A checkout, but git isn't installed: don't replace it with a tarball.
+        say "SuperBridge $LATEST_VERSION is available (this checkout is $SB_VERSION): $RELEASES_URL"
+    else
+        switch_tarball
     fi
+}
+
+restart_self() {  # message
+    say "$1; restarting the deploy script."
+    say ""
+    cleanup
+    trap - EXIT ERR INT TERM
+    cd "$REPO"
+    SB_SKIP_UPDATE_CHECK=1 exec bash "$REPO/deploy/proxmox/superbridge-deploy.sh"
+}
+
+switch_checkout() {
     if ! git -C "$REPO" diff --quiet 2>/dev/null || ! git -C "$REPO" diff --cached --quiet 2>/dev/null; then
         warn "SuperBridge $LATEST_VERSION is available (this copy is $SB_VERSION), but this checkout has local changes; not switching it. $RELEASES_URL"
         return 0
@@ -340,11 +357,39 @@ check_for_release() {
         warn "Could not switch to v$LATEST_VERSION; carrying on with $SB_VERSION."
         return 0
     fi
-    say "Switched to v$LATEST_VERSION; restarting the deploy script."
-    say ""
-    cleanup
-    trap - EXIT ERR INT TERM
-    SB_SKIP_UPDATE_CHECK=1 exec bash "$SCRIPT_DIR/superbridge-deploy.sh"
+    restart_self "Switched to v$LATEST_VERSION"
+}
+
+switch_tarball() {  # replace a release tarball (or other plain copy) with the newer release
+    local parent backup staged
+    parent=$(dirname "$REPO")
+    backup="$REPO-$SB_VERSION-bak"
+    [[ -e $backup ]] && backup+="-$(date +%Y%m%d%H%M%S)"
+    say "SuperBridge $LATEST_VERSION is available (this copy is $SB_VERSION)."
+    if [[ $REPO == / || ! -w $parent ]]; then
+        say "Can't replace $REPO in place: $RELEASES_URL"
+        return 0
+    fi
+    confirm "Download v$LATEST_VERSION into $REPO and restart? This copy is kept as $backup" y || return 0
+    if ! staged=$(mktemp -d "$REPO.new.XXXXXX" 2>/dev/null); then
+        warn "Can't write next to $REPO; carrying on with $SB_VERSION. $RELEASES_URL"
+        return 0
+    fi
+    if ! curl -fsSL --max-time 120 "$TARBALL_URL/v$LATEST_VERSION.tar.gz" | tar xz --strip-components=1 -C "$staged" 2>/dev/null ||
+        [[ $(cat "$staged/VERSION" 2>/dev/null) != "$LATEST_VERSION" || ! -f $staged/deploy/proxmox/superbridge-deploy.sh ]]; then
+        rm -rf "$staged"
+        warn "Could not download v$LATEST_VERSION; carrying on with $SB_VERSION. $RELEASES_URL"
+        return 0
+    fi
+    chmod 755 "$staged"
+    if ! mv "$REPO" "$backup" || ! mv "$staged" "$REPO"; then
+        [[ -d $REPO ]] || mv "$backup" "$REPO"
+        rm -rf "$staged"
+        warn "Could not swap in v$LATEST_VERSION; carrying on with $SB_VERSION."
+        return 0
+    fi
+    logonly "release check: $REPO replaced with v$LATEST_VERSION, old copy at $backup"
+    restart_self "Downloaded v$LATEST_VERSION (old copy: $backup)"
 }
 
 # ------------------------------------------------------------------ scan
