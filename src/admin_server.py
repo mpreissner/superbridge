@@ -433,6 +433,13 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _send(self, body, status=200, content_type="text/html; charset=utf-8"):
+        if isinstance(body, str) and content_type.startswith("text/html"):
+            # Several containers may each run a chime: the admin-only name in
+            # the tab title tells their admin pages apart.
+            name = chime_display_name()
+            if name:
+                body = body.replace("<title>SuperBridge Admin</title>",
+                                    f"<title>SuperBridge Admin · {html.escape(name)}</title>", 1)
         body = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -842,12 +849,14 @@ to search the full list of entities that could fill that role.</p>
 
     def chime_save(self, form):
         old = load_chime_config()
-        cfg = {"enabled": form.get("enabled") == "1",
+        cfg = {"name": form.get("name", "").strip()[:CHIME_NAME_MAX],
+               "enabled": form.get("enabled") == "1",
                "apply_volume": form.get("apply_volume") == "1",
                "media_players": [p for p in self.form_multi.get("players", []) if p]}
         _save_json(CHIME_CONFIG_FILE, cfg)
         # The enabled flag gates the connection to Protect; speakers and volume
-        # are read on every ring, and Protect owns the ringtone list.
+        # are read on every ring, the name is the admin's only, and Protect owns
+        # the ringtone list.
         if bool(old.get("enabled")) != cfg["enabled"]:
             restart_chime_service()
         self.redirect("/chime?saved=1")
@@ -880,12 +889,16 @@ to search the full list of entities that could fill that role.</p>
             err = f'<p class="err">Could not fetch media players from HA: {html.escape(str(e))}</p>'
         chosen = set(chime_config_players(cfg))
         known = {eid for eid, _ in players}
+        choices = [(eid, f"{fn} ({eid})", eid in chosen, fn) for eid, fn in players]
+        choices += [(eid, f"{eid} (not in HA)", True, eid) for eid in sorted(chosen - known)]
         opts = "".join(
-            f'<option value="{html.escape(eid)}"{" selected" if eid in chosen else ""}>'
-            f'{html.escape(fn)} ({html.escape(eid)})</option>' for eid, fn in players)
-        opts += "".join(f'<option value="{html.escape(eid)}" selected>{html.escape(eid)} (not in HA)</option>'
-                        for eid in sorted(chosen - known))
-        size = min(max(len(players), 3), 10)
+            f'<label class="opt"><input type="checkbox" name="players" value="{html.escape(eid)}"'
+            f' data-label="{html.escape(short)}"{" checked" if on else ""}> {html.escape(text)}</label>'
+            for eid, text, on, short in choices) or '<span class="hint">No media players in HA.</span>'
+        picked = [short for _, _, on, short in choices if on]
+        summary = (", ".join(picked) if len(picked) <= 2 else f"{len(picked)} speakers selected") \
+            if picked else "No speakers selected"
+        name = str(cfg.get("name") or "")
         rows = []
         for n, e in load_chime_ringtones():
             kb = f"{int(e.get('size', 0)) / 1024:.0f} KB" if e.get("size") else ""
@@ -904,21 +917,40 @@ to search the full list of entities that could fill that role.</p>
         saved = '<p class="ok">Saved.</p>' if query.get("saved") else ""
         body = PAGE_HEAD + f"""
 <nav><a href="/">Settings</a><a href="/devices">Devices</a><a href="/chime" class="active">Chime</a><a href="/entities">All entities</a></nav>
-<h1>Virtual chime {status}</h1>
+<h1>{html.escape(name) if name else "Virtual chime"} {status}</h1>
 <p>Presents a UniFi <b>Smart PoE Chime</b> to Protect. Adopt it in Protect, pair it with a doorbell,
 and pick the doorbell's ringtone there. Protect copies its ringtones (the built-in ones and any you upload)
-to the chime, and rings and "Test tone on device" play the chosen one on the speakers below.</p>
+to the chime, and doorbell rings and the play button on the chime's settings in Protect play the chosen
+one on the speakers below. Removing the chime in Protect factory-resets it, and it is offered for adoption again.</p>
 <p class="hint">Firmware {fw}{fw_note}. Protect's firmware updates are simulated: the version is named
 by the image md5 from the firmware catalogue, then the chime reconnects reporting it.</p>
 {err}{saved}
+<style>
+details.multi{{position:relative;max-width:480px}}
+details.multi summary{{list-style:none;cursor:pointer;padding:.5rem .65rem;border:1px solid var(--border);border-radius:6px;background:var(--surface);font-size:.9rem}}
+details.multi summary::-webkit-details-marker{{display:none}}
+details.multi summary::after{{content:"\\25BE";float:right;color:var(--text-faint)}}
+details.multi[open] summary{{border-color:var(--accent)}}
+details.multi .menu{{position:absolute;z-index:10;left:0;right:0;margin-top:.25rem;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 18px rgba(16,24,40,.12);padding:.3rem 0}}
+details.multi label.opt{{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}}
+details.multi label.opt:hover{{background:var(--accent-soft)}}
+</style>
 <form method="post" action="/chime/save" class="card">
+  <label for="chime-name"><b>Name</b></label>
+  <input type="text" id="chime-name" name="name" maxlength="{CHIME_NAME_MAX}" value="{html.escape(name)}"
+    placeholder="e.g. Front door chime" style="max-width:480px">
+  <span class="hint">Shown only here and in the browser tab, to tell this container's chime apart from others.
+  Protect keeps its own name for the device.</span>
   <label class="inline"><input type="checkbox" name="enabled" value="1"{" checked" if cfg.get("enabled") else ""}>
     Enabled (advertise the chime to Protect)</label>
   <label class="inline"><input type="checkbox" name="apply_volume" value="1"{" checked" if cfg.get("apply_volume") else ""}>
     Apply Protect's ring volume to the speakers (restored after the ring)</label>
   <h2>Speakers</h2>
-  <select name="players" multiple size="{size}" style="min-width:360px">{opts}</select>
-  <span class="hint">Home Assistant media players that play the chime. Ctrl/Cmd-click to choose several.
+  <details class="multi" id="players">
+    <summary>{html.escape(summary)}</summary>
+    <div class="menu">{opts}</div>
+  </details>
+  <span class="hint">Home Assistant media players that play the chime; tick as many as you like.
   They fetch the ringtone from this container over HTTP on port {CHIME_RINGTONE_PORT}.</span>
   <p><button class="btn" type="submit">Save</button></p>
 </form>
@@ -930,6 +962,17 @@ by the image md5 from the firmware catalogue, then the chime reconnects reportin
   </table></div>
 </div>
 <script>
+(function(){{
+  var d = document.getElementById('players');
+  if (!d) return;
+  var sum = d.querySelector('summary');
+  d.addEventListener('change', function(){{
+    var on = Array.prototype.map.call(d.querySelectorAll('input:checked'), function(i){{ return i.dataset.label; }});
+    sum.textContent = !on.length ? 'No speakers selected'
+      : (on.length <= 2 ? on.join(', ') : on.length + ' speakers selected');
+  }});
+  document.addEventListener('click', function(e){{ if (d.open && !d.contains(e.target)) d.open = false; }});
+}})();
 function testTrack(n, btn){{
   btn.disabled = true;
   fetch('/chime/test', {{method:'POST', headers:{{'Content-Type':'application/x-www-form-urlencoded'}}, body:'track_no='+n}})
@@ -946,8 +989,16 @@ CHIME_RINGTONE_DIR = "/opt/superbridge/ringtones"
 CHIME_RINGTONE_PORT = 8098
 
 
+CHIME_NAME_MAX = 64
+
+
 def load_chime_config():
     return _load_json(CHIME_CONFIG_FILE, {"enabled": False, "apply_volume": False, "media_players": []})
+
+
+def chime_display_name():
+    cfg = load_chime_config()
+    return str(cfg.get("name") or "").strip() if isinstance(cfg, dict) else ""
 
 
 def chime_config_players(cfg):

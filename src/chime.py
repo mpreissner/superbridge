@@ -190,6 +190,41 @@ def delete_ringtone(track_no):
     log(f"  deleted ringtone {track_no} {(entry or {}).get('name')!r}")
 
 
+def clear_ringtones():
+    with _ringtone_lock:
+        index = _load_json(RINGTONE_INDEX, {})
+        tracks = set(index) if isinstance(index, dict) else set()
+        if os.path.isdir(RINGTONE_DIR):
+            tracks |= {f[:-4] for f in os.listdir(RINGTONE_DIR) if f.endswith(".mp3")}
+            _save_json(RINGTONE_INDEX, {})
+        for t in tracks:
+            try:
+                os.remove(ringtone_path(int(t)))
+            except (ValueError, FileNotFoundError):
+                pass
+    return len(tracks)
+
+
+# --- factory reset -----------------------------------------------------------
+
+# Protect's unadopt ("Remove" on the chime) publishes devices.factoryReset, which
+# sends a chime the UCP4 request "factoryReset" with an empty body. The others
+# are accepted in case a firmware or console revision renames it.
+RESET_ACTIONS = ("factoryReset", "resetToDefaults", "ResetToDefaults", "unadopt")
+
+
+def factory_reset(reason):
+    """Forget the adoption as a real chime does: drop the adopted flag and any
+    token (discovery then shows the chime as adoptable again) and the ringtones
+    Protect pushed (it pushes them again after the next adoption). The installed
+    firmware version survives, as it does on hardware; chime.json (the admin's
+    speakers and name) is not Protect's and is kept."""
+    update_state(adopted=False, token=None)
+    removed = clear_ringtones()
+    log(f"factory reset ({reason}); cleared {removed} ringtone(s); "
+        "advertising for adoption again")
+
+
 def cert_fingerprint():
     with open(CERT) as f:
         der = ssl.PEM_cert_to_DER_cert(f.read())
@@ -479,6 +514,8 @@ def handle_request(action, body):
     body = body if isinstance(body, dict) else {}
     if action == "changeUserPassword":
         return {}  # nothing to protect; never log the body (it holds passwords)
+    if action in RESET_ACTIONS:
+        return {}  # the reset itself runs after the reply is sent (connect_once)
     if action == "networkStatus":
         return {"linkSpeedMbps": LINK_SPEED_MBPS}
     if action == "getInfo":
@@ -579,6 +616,17 @@ def connect_once(state):
         status = head.split(b"\r\n", 1)[0]
         if b" 101" not in status:
             log(f"  upgrade refused: {head[:400]!r} {rest[:200]!r}")
+            parts = status.split()
+            code = parts[1] if len(parts) > 1 else b""
+            if adopted and code == b"403" and b"not adopted" in head + rest:
+                # Removed from Protect while we were not connected (so the
+                # factoryReset request never arrived): it no longer knows us.
+                factory_reset("console says not adopted")
+            elif not adopted and token and code.startswith(b"4"):
+                # The adoption token was rejected (revoked, expired, or the
+                # adoption was cancelled): stop retrying it, wait for a new one.
+                update_state(token=None)
+                log("  adoption token rejected; dropped, waiting for /api/adopt")
             return
         log("  connected")
         if not adopted:
@@ -628,6 +676,9 @@ def connect_once(state):
                 if err:
                     rh["error"] = err
                 send(2, pack(rh, resp))
+                if action in RESET_ACTIONS and not err:
+                    factory_reset(f"{action} from console")
+                    return
             else:
                 log(f"  <- {mtype} {action}: {json.dumps(body, default=str)[:300]}")
     finally:

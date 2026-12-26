@@ -154,6 +154,31 @@ again when a ringtone is added or removed in Protect, only if
     the response to Protect.
 - HA credentials come from the same file as ha_link (`/opt/superbridge/ha_config.json`).
 
+### Removal from Protect (factory reset)
+
+"Remove" on the chime in Protect runs `devices.unadopt`, which publishes
+`devices.factoryReset`. For a chime (the default branch) that sends the UCP4
+request **`factoryReset`** with an empty body, then deletes the device and
+revokes its pending adoption tokens. The chime:
+- replies `{}` (errorCode 0), then resets: `chime_state.json` gets
+  `adopted: false, token: null`, and the ringtones Protect pushed are deleted
+  (Protect pushes them again after the next adoption);
+- keeps the installed firmware version, as hardware does, and keeps
+  `chime.json`, which holds the admin's settings rather than Protect state;
+- hangs up and waits for a new `/api/adopt`. Discovery reads the adopted flag
+  on every reply, so the chime shows as adoptable again right away.
+
+`resetToDefaults`, `ResetToDefaults` and `unadopt` are handled the same way in
+case a later Protect renames the request.
+
+If the chime was removed while it was offline, the request never arrives. On
+the next dial Protect has no adopted record for the MAC, and it refuses the
+upgrade with **`403 not adopted`**. A chime that thinks it is adopted treats
+exactly that refusal as a removal and runs the same reset. Other refusals, such
+as a 503 while Protect restarts, leave the state alone. A chime that is not yet
+adopted and holds a token that gets any 4xx (revoked, expired or cancelled)
+drops the token and waits for a new adoption instead of retrying forever.
+
 ### Discovery
 
 `discovery_responder.py` answers a command-0 broadcast with a **second** reply
@@ -211,17 +236,25 @@ The existing **Chime** template in admin_server becomes a real feature:
   SuperBridge, for the reason given under Limits.
 - Stored in `/opt/superbridge/chime.json`:
   ```json
-  {"enabled": true, "apply_volume": false,
+  {"name": "Front door chime", "enabled": true, "apply_volume": false,
    "media_players": ["media_player.kitchen", "media_player.living_room"]}
   ```
 - Every ringtone plays on the same speakers; which ringtone plays is Protect's
   choice per doorbell. Files from the earlier per-track schema
   (`tracks[].media_players` or `media_player`) are read as the union of their
   speakers until saved.
-- The page has a Speakers multi-select of HA media_player entities and a
-  read-only **Ringtones from Protect** table (track, name, size, received) with
+- `name` (up to 64 characters, optional) is for the admin only, so that
+  several containers that each run a chime can be told apart. It is the Chime
+  page's heading and is appended to the browser tab title on every admin page.
+  It is never sent to Protect, which keeps its own device name.
+- Speakers are picked from a dropdown of checkboxes, one per HA media_player
+  entity. It is a `<details>` element that also works without JS; the summary
+  shows the chosen names, or a count when more than two are chosen. Saved
+  players that are missing from HA stay listed as "(not in HA)". The page also
+  has a read-only **Ringtones from Protect** table (track, name, size, received) with
   a **Test** button per row (same HA call, repeat 1).
-- Saving restarts the chime service only when `enabled` changes.
+- Saving restarts the chime service only when `enabled` changes. Name,
+  speakers and volume take effect without a restart.
 - **No Ubiquiti audio ships with SuperBridge.** Protect pushes the built-in
   ringtones itself, so there is no install-time copy from the NVR.
 - The old `chime` entry in `SUPERLINK_TEMPLATES` is removed, so it can't be
@@ -260,8 +293,10 @@ The existing **Chime** template in admin_server becomes a real feature:
 3. After connect the log shows `stored ringtone 1 'Default'` through
    `4 'Express-Line'` (plus any custom ones), and the admin Ringtones table
    lists them. A restart re-sends nothing (md5s match).
-4. Pick a ringtone for the paired doorbell; "Test tone on device" in Protect
-   logs `play ringtone <n> '<name>'` and plays it on every configured speaker.
+4. Pick a ringtone for the paired doorbell. The play button on the chime's own
+   settings in Protect (`play-speaker`) logs `play ringtone <n> '<name>'` and
+   plays it on every configured speaker. "Test tone on device" on the doorbell
+   page sounds only the doorbell; it never reaches a chime.
 5. Upload a custom ringtone in Protect: it is stored as track 5+; deleting it in
    Protect removes it. A real doorbell press plays the chosen ringtone; repeat
    is honored.
@@ -273,3 +308,13 @@ The existing **Chime** template in admin_server becomes a real feature:
    the md5 match and "firmware 1.7.18 -> 1.7.20 (from catalogue)". The chime goes
    offline for about 15 s and comes back on 1.7.20 with no update offered. The
    version survives a service restart.
+9. Set a name and tick two speakers in the admin: the heading, the tab title
+   and the dropdown summary show them. No service restart happens, and the
+   next ring uses the new speakers.
+10. Remove the chime in Protect: the chime log shows `<- request factoryReset`
+    and `factory reset (factoryReset from console)`. The admin shows Not
+    adopted with an empty Ringtones table, and Protect lists the chime as
+    adoptable again. Adopting it again works and the ringtones come back.
+11. Stop the chime service, remove the chime in Protect, then start the
+    service: the log shows `upgrade refused ... 403 ... not adopted`, then
+    `factory reset (console says not adopted)`, and the chime is adoptable again.
