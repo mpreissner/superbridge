@@ -1,0 +1,124 @@
+# Virtual siren
+
+A published SuperBridge device of type **siren** shows up in Protect as a USL
+Siren (USL-Siren-US, sysId 44698) under the virtual SuperLink gateway. When
+Protect sounds the siren (Test sound, an alarm, "play until stopped"), SuperBridge
+plays a siren tone on the mapped Home Assistant speakers. It can also turn on an
+HA `siren` entity and a strobe light. The device lives on the SuperLink side
+(`lora_gateway.py`), unlike the virtual chime.
+
+## What Protect sends (service.js, Protect 7.4.119)
+
+- Discovery: ssid sysId 44698 maps to a `siren` record (product usl-siren,
+  platform st50h, LoRa, downlink ALWAYS). The existing gateway discovery and
+  adoption path handles it unchanged.
+- **loraSirenPlay** sends one PROPERTY_SET on channel 0:
+  - `ALARM_LIGHT_CONFIG` (39)
+  - `ALARM_LIGHT_CONTROL` (38) {enabled, duration}
+  - `ALARM_SOUND_CONFIG` (37) {RTTTL melody}
+  - `ALARM_SOUND_CONTROL` (36) {enabled, volume, duration}
+- Durations: Test sound is 5 s. Alarms use their configured seconds. "Until
+  stopped" sends 600 s and sends it again every 300 s.
+- **loraSirenStop** sends LIGHT_CONTROL and SOUND_CONTROL with enabled off.
+  Disarming calls it.
+- The caller waits for any reply that carries the same tag. Our echo
+  PROPERTY_REPORT resolves it. Protect tracks `sirenStatus` itself.
+- Protect's default melody is `:d=32,o=7,b=750:e,f,f#,g,g#,a,a#,a,g#,g,f#,f`,
+  a 0.12 s warble that the device loops for the whole duration.
+
+### Property layouts
+
+| id | name | size | layout |
+|----|------|------|--------|
+| 36 | ALARM_SOUND_CONTROL | 6 | flags u8 (bit0 enabled), volume u8 0–100, duration u32BE ms |
+| 37 | ALARM_SOUND_CONFIG | dynamic | patternId u8 (0 EMPTY, 1 RTTTL) + ASCII RTTTL |
+| 38 | ALARM_LIGHT_CONTROL | 5 | flags u8, duration u32BE ms |
+| 39 | ALARM_LIGHT_CONFIG | dynamic | patternId u8 (0 EMPTY, 1 STATE_ARRAY) + 12-byte states |
+
+- A **dynamic** property is advertised with valueSize 0 in DEVICE_INFO_REPORT.
+  On the wire it is `[pid][ch][len u8][value]`, at most 237 bytes.
+- `decode_properties` already reads that framing. `encode_property_report`
+  gains the length byte for size-0 properties.
+- ALARM_INPUT (43/44) is left out: there is no siren input to map.
+
+## Gateway profile
+
+- New profile 44698 `USL-Siren-US` / `usl-siren` with the common properties
+  (uptime, battery, report interval, firmware) plus 36–39. It has no report
+  properties.
+- Defaults: both control properties are off, both config properties are EMPTY
+  (`00`).
+- BATTERY reports 100 %, flags 0x02 (plugged in), because the siren is
+  mains-powered from HA's point of view. A mapped `battery` role is not offered.
+- PROPERTY_SET stores 36–39 like any other setting and echoes them back. For a
+  siren it also hands the applied values to `siren.py`. Nothing plays while
+  the device is offline, and its reply is withheld.
+
+## siren.py (inside the lora_gateway process)
+
+- **Start:** SOUND_CONTROL enabled with duration > 0.
+  - Render the RTTTL to a WAV using our own synthesizer: phase-continuous
+    tone, 22.05 kHz mono 16-bit. The RTTTL comes from this SET or, failing
+    that, the last one stored.
+  - With no or unparsable RTTTL, use our own two-tone fallback.
+  - The clip loops the melody for min(remaining, 30 s).
+  - Serve it at `http://GATEWAY_IP:8097/siren/<hash>.wav` (SIREN_AUDIO_PORT)
+    from a ThreadingHTTPServer started with the gateway.
+  - Set every mapped speaker to Protect's volume and remember the old level.
+    Play the clip, wait until playback ends, and play it again until the
+    deadline.
+- **Renewal:** a SET that starts the siren while it is already sounding only
+  moves the deadline. Playback does not restart.
+- **Stop:** SOUND_CONTROL off, the deadline passing, or the device being
+  unpublished. Then `media_player.media_stop` the speakers and restore their
+  volume.
+- **HA siren role:** `siren.turn_on` on start and `siren.turn_off` on stop.
+  It is sent without a duration because not every integration supports one.
+  SuperBridge turns it off at the deadline itself.
+- **Light role (light / switch):** turned on while LIGHT_CONTROL is enabled
+  and turned off when it ends. A light that was already on before the alarm
+  is left on.
+- **Generated audio only.** No Ubiquiti audio ships or is copied. The tone is
+  synthesized from the RTTTL text Protect sends over the wire.
+
+## Admin UI
+
+- The `siren` template in `SUPERLINK_TEMPLATES` becomes:
+  - `primary` **Speakers**: media_player, multi-select, stored comma-joined.
+  - `siren` **HA siren**: the siren domain, optional.
+  - `light` **Strobe light**: light or switch, optional.
+- At least one of primary and siren is required (`require_any`).
+- Roles gain a `multi` flag. A multi role renders as the same checkbox
+  dropdown the chime page uses, and saving joins the checked entities with
+  commas. The in-use check splits on commas.
+
+## ha_link
+
+- Add `LINKED_TYPES["siren"] = 44698`. Test sensors accept it too.
+- `DEFINING_ROLES[44698] = ("primary", "siren")`. The speaker role is down
+  only when every listed speaker is unavailable, so the siren goes offline in
+  Protect only when nothing can sound.
+- The siren has no state fields to read beyond availability.
+- `ha_registry` already disables Protect's HA copy of every linked device.
+
+## Install and deploy
+
+- The firewall note in the deploy script lists TCP 8097 (siren audio) from HA's
+  speakers.
+- `superbridge.env.example` notes that GATEWAY_IP is also used for siren audio.
+- VERSION 0.4.0. Deploy to CT 135 only. CT 137 waits until you say it's baked.
+
+## Test plan
+
+- Local:
+  - Codec round-trip of a captured-shape siren PROPERTY_SET, with both dynamic
+    properties.
+  - The DEVICE_INFO table advertises 37 and 39 with size 0.
+  - The RTTTL parser handles Protect's default melody and the WAV duration is
+    right.
+  - Admin role form: multi save, require_any, in-use.
+- CT 135:
+  - Publish a siren mapped to a speaker, then adopt it in Protect.
+  - Run Test sound and check the speaker plays about 5 s and its volume is
+    restored.
+  - Play until stopped, then stop: playback ends.
