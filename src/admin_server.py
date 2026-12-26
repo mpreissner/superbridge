@@ -172,8 +172,13 @@ SUPERLINK_TEMPLATES = {
         "roles": {
             "primary": {"label": "Speakers", "required": False, "multi": True,
                         "match": [("media_player", None)]},
-            "siren": {"label": "HA siren", "required": False,
-                      "match": [("siren", None)]},
+            # Integrations expose a siren either in the siren domain (ZHA,
+            # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
+            # (ring-mqtt, Konnected, deCONZ). Never an alarm panel: triggering
+            # one can dispatch monitoring.
+            "siren": {"label": "HA siren (siren or switch)", "required": False,
+                      "match": [("siren", None), ("switch", None)],
+                      "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
             "light": {"label": "Strobe light (light, light switch or outlet)", "required": False,
                       "match": [("light", None), ("switch", None)]},
         },
@@ -285,6 +290,21 @@ def rank_candidates(pool, name):
     return [s for _, s in scored], True
 
 
+def preferred_first(ordered, prefer):
+    """Stable-sort a role's likely entities to the front: those in the
+    preferred domain or with a preferred word in their id or name (the
+    switch domain holds far more than sirens)."""
+    if not prefer:
+        return ordered
+    domain, words = prefer
+    def likely(s):
+        if s["entity_id"].split(".", 1)[0] == domain:
+            return True
+        attrs = s.get("attributes", {})
+        return bool(words & tokenize(f"{s['entity_id']} {attrs.get('friendly_name', '')}"))
+    return sorted(ordered, key=lambda s: not likely(s))
+
+
 def split_role(value):
     """Entities in a role value: one entity id, or a comma list for a
     multi role. SYNTHETIC is not an entity."""
@@ -307,9 +327,10 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices):
     in_use = build_in_use(devices)
     if show_all:
         ordered, filtered = sorted(pool, key=lambda s: s["entity_id"]), False
+        ordered = preferred_first(ordered, role.get("prefer"))
     else:
         ordered, filtered = rank_candidates(pool, name)
-        ordered = ordered[:25]
+        ordered = preferred_first(ordered, role.get("prefer"))[:25]
     out = []
     if role.get("synthesizable"):
         out.append({

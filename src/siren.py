@@ -307,7 +307,7 @@ class _Siren:
             _call("media_player", "volume_set",
                   {"entity_id": self.players, "volume_level": volume / 100}, "volume_set")
         if self.siren_entity:
-            _call("siren", "turn_on", {"entity_id": self.siren_entity}, "siren.turn_on")
+            self._switch_siren("turn_on")
 
     def _clip_done(self):
         if not self.played_at:
@@ -336,7 +336,13 @@ class _Siren:
                   f"volume restore {p}")
         self.restore, self.played_at = {}, 0.0
         if self.siren_entity:
-            _call("siren", "turn_off", {"entity_id": self.siren_entity}, "siren.turn_off")
+            self._switch_siren("turn_off")
+
+    def _switch_siren(self, service):
+        # A siren entity or a switch (ring-mqtt, Konnected): call the
+        # entity's own domain.
+        domain = self.siren_entity.split(".", 1)[0]
+        _call(domain, service, {"entity_id": self.siren_entity}, f"{domain}.{service}")
 
     def _switch_light(self, on):
         domain = self.light_entity.split(".", 1)[0]

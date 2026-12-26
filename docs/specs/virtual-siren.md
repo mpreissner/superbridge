@@ -72,9 +72,14 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 - **Stop:** SOUND_CONTROL off, the deadline passing, or the device being
   unpublished. Then `media_player.media_stop` the speakers and restore their
   volume.
-- **HA siren role:** `siren.turn_on` on start and `siren.turn_off` on stop.
-  It is sent without a duration because not every integration supports one.
-  SuperBridge turns it off at the deadline itself.
+- **HA siren role (siren / switch):** `turn_on` on start and `turn_off` on
+  stop, in the entity's own domain. Integrations differ: ZHA, Z-Wave JS,
+  MQTT siren and the core Ring integration (camera sirens) use the `siren`
+  domain. ring-mqtt (alarm base station), Konnected and deCONZ expose the
+  siren as a `switch`. It is sent without a duration because not every
+  integration supports one. SuperBridge turns it off at the deadline itself.
+  `alarm_control_panel` entities are deliberately not accepted, because
+  triggering a panel can dispatch professional monitoring.
 - **Light role (light / switch):** any `light.*` or `switch.*` entity, which
   covers light switches and outlets. It flashes while LIGHT_CONTROL is
   enabled, toggling on/off every 3 s (`FLASH_SECONDS`), starting with the
@@ -87,7 +92,10 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 
 - The `siren` template in `SUPERLINK_TEMPLATES` becomes:
   - `primary` **Speakers**: media_player, multi-select, stored comma-joined.
-  - `siren` **HA siren**: the siren domain, optional.
+  - `siren` **HA siren (siren or switch)**: siren or switch domain,
+    optional. A role `prefer` hint (domain, words) moves siren-domain
+    entities and ones named siren/alarm/bell/horn/buzzer/klaxon to the top
+    of the candidate list, because the switch pool is large.
   - `light` **Strobe light (light, light switch or outlet)**: light or
     switch domain, optional.
 - At least one of primary and siren is required (`require_any`).
