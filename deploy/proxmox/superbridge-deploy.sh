@@ -22,6 +22,9 @@ LOG_DIR=/var/log/superbridge-deploy
 TS="$(date +%Y%m%d-%H%M%S)"
 LOG="$LOG_DIR/$TS.log"
 LOCAL_NODE="$(hostname -s)"
+RELEASES_API=https://api.github.com/repos/mpreissner/superbridge/releases/latest
+RELEASES_URL=https://github.com/mpreissner/superbridge/releases
+LATEST_VERSION=""  # newest published release, if GitHub answered
 
 # State used by the failure handler.
 MODE=""            # new | upgrade
@@ -291,6 +294,57 @@ preflight() {
     logonly "pve: $(pveversion 2>/dev/null)"
     logonly "node: $LOCAL_NODE"
     logonly "cluster: $(pvecm status 2>/dev/null | awk -F': *' '/^Name:/{print $2; exit}' || true)"
+    check_for_release
+}
+
+# ------------------------------------------------------------------ release check
+
+version_newer() {  # a b: true if a is a newer version than b
+    [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1) == "$1" ]]
+}
+
+latest_release() {  # prints the newest release version, or nothing
+    curl -fsS --max-time 5 -H 'Accept: application/vnd.github+json' "$RELEASES_API" 2>/dev/null |
+        perl -MJSON::PP -0777 -ne '
+            my $t = eval { decode_json($_)->{tag_name} } // "";
+            $t =~ s/^v//;
+            print $t if $t =~ /^[0-9]+(\.[0-9]+)*$/;' 2>/dev/null || true
+}
+
+check_for_release() {
+    if [[ -n ${SB_SKIP_UPDATE_CHECK:-} ]]; then
+        logonly "release check: skipped"
+        return 0
+    fi
+    LATEST_VERSION=$(latest_release)
+    if [[ -z $LATEST_VERSION ]]; then
+        logonly "release check: no answer from GitHub"
+        return 0
+    fi
+    logonly "release check: latest $LATEST_VERSION, this copy $SB_VERSION"
+    version_newer "$LATEST_VERSION" "$SB_VERSION" || return 0
+
+    say ""
+    # REPO must be the checkout's top, not a copy that happens to sit in some other repo.
+    if [[ $(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null) != "$REPO" ]]; then
+        say "SuperBridge $LATEST_VERSION is available (this copy is $SB_VERSION): $RELEASES_URL"
+        return 0
+    fi
+    if ! git -C "$REPO" diff --quiet 2>/dev/null || ! git -C "$REPO" diff --cached --quiet 2>/dev/null; then
+        warn "SuperBridge $LATEST_VERSION is available (this copy is $SB_VERSION), but this checkout has local changes; not switching it. $RELEASES_URL"
+        return 0
+    fi
+    say "SuperBridge $LATEST_VERSION is available (this checkout is $SB_VERSION)."
+    confirm "Switch this checkout to v$LATEST_VERSION and restart?" y || return 0
+    if ! run git -C "$REPO" fetch --quiet --tags origin || ! run git -C "$REPO" checkout --quiet "v$LATEST_VERSION"; then
+        warn "Could not switch to v$LATEST_VERSION; carrying on with $SB_VERSION."
+        return 0
+    fi
+    say "Switched to v$LATEST_VERSION; restarting the deploy script."
+    say ""
+    cleanup
+    trap - EXIT ERR INT TERM
+    SB_SKIP_UPDATE_CHECK=1 exec bash "$SCRIPT_DIR/superbridge-deploy.sh"
 }
 
 # ------------------------------------------------------------------ scan
@@ -334,6 +388,9 @@ scan() {
         local i f
         for i in "${!FOUND[@]}"; do
             IFS='|' read -r vmid node name status ip ver <<<"${FOUND[$i]}"
+            if [[ -n $LATEST_VERSION && $ver =~ ^[0-9]+(\.[0-9]+)*$ ]] && version_newer "$LATEST_VERSION" "$ver"; then
+                ver+=" ($LATEST_VERSION available)"
+            fi
             printf '  %-4s %-7s %-12s %-16s %-9s %-15s %s\n' "$((i + 1))" "$vmid" "$node" "$name" "$status" "$ip" "$ver"
         done
     fi

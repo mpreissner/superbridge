@@ -134,6 +134,12 @@ Upgrades snapshot the container first (or tar a backup when the storage can't
 snapshot), keep the identity, cert, HA link, sensor state and Protect JS, and
 offer a rollback if the health check fails.
 
+At start the script checks GitHub for a newer release. In a clean git
+checkout it offers to switch to the new release tag and restart itself; in a
+copied tree it only says a newer version exists. The upgrade list marks
+containers running an older version. Set `SB_SKIP_UPDATE_CHECK=1` to skip
+the check (for example on a node without internet).
+
 **Logs** go to `/var/log/superbridge-deploy/<timestamp>-<ctid>.log` on the node
 (mode 600). Passwords and tokens are redacted; IPs, MACs and CT IDs are kept.
 Read it, then send it with any bug report.
