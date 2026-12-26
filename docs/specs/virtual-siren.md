@@ -85,6 +85,9 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   enabled, toggling on/off every 3 s (`FLASH_SECONDS`), starting with the
   opposite of its current state. When the control ends, it goes back to
   how it was before the alarm (on or off).
+- **Firmware:** OTA updates use the shared sensor flow. `fw_catalog.PLATFORMS`
+  lists `usl-siren` on platform `st50h`, so a pushed image's md5 resolves to
+  its version (1.3.0 at the time of writing).
 - **Generated audio only.** No Ubiquiti audio ships or is copied. The tone is
   synthesized from the RTTTL text Protect sends over the wire.
 
