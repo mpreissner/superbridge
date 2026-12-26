@@ -5,21 +5,49 @@ sees your Home Assistant entities as SuperLink sensors, sirens and a chime.
 
 ## Install
 
-1. Add this repository to the add-on store, or copy the assembled add-on
-   (`ha-addon/build.sh /addons/superbridge`) into `/addons` on the HA host.
-   For now the add-on is built on your HA machine, which takes a few minutes.
-2. Fill in the options:
+1. Assemble the add-on into `/addons` on the HA host. From the
+   **Terminal & SSH** add-on:
+
+   ```sh
+   git clone https://github.com/mpreissner/superbridge.git
+   superbridge/ha-addon/build.sh /addons/superbridge
+   ```
+
+   Or run `ha-addon/build.sh` on any machine with git and bash, and copy the
+   resulting `superbridge` folder into the `addons` share (Samba add-on).
+2. Settings → Add-ons → Add-on Store → ⋮ → **Check for updates**, then install
+   SuperBridge from *Local add-ons*. It is built on your HA machine, which
+   takes a few minutes.
+3. Fill in the options:
    - `console_ip`: the IP address of your Protect console.
    - `nvr_ssh_user` and `nvr_ssh_password`: SSH login for the console. On
      first start, SuperBridge copies the parts of Protect's code it needs for
      the handshake from your console. It never ships them. It logs in again
      only when Protect updates.
-3. Start the add-on and open **SuperBridge** from the sidebar.
-4. Map entities to devices, then adopt the **USL Gateway** and the chime in
+4. Start the add-on and open **SuperBridge** from the sidebar.
+5. Map entities to devices, then adopt the **USL Gateway** and the chime in
    Protect.
 
 The HA connection is set up for you through the Supervisor, so there is no
 URL or token to enter.
+
+## Update
+
+Pull the new code and assemble it again, then check for updates in the
+add-on store and press **Update**:
+
+```sh
+git -C superbridge pull
+superbridge/ha-addon/build.sh /addons/superbridge
+```
+
+The gateway identity, mappings and state are kept.
+
+## Uninstall
+
+Remove the gateway and the chime in Protect first, while the add-on still
+runs, then uninstall it. Uninstalling deletes the add-on's data, so a later
+install is a new gateway that has to be adopted again.
 
 ## Why it needs host networking and NET_ADMIN
 

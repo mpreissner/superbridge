@@ -20,8 +20,27 @@ firmware.
 | USL-GlassBreak-US | glass break sensors, plus motion and tamper |
 | UniFi Chime | media players that play Protect's ringtones, custom ones included |
 
-Map entities to devices in the admin UI (`http://<container>:8099`), then adopt
-the devices in Protect.
+Map entities to devices in the admin UI (`http://<container>:8099`, or
+**SuperBridge** in the HA sidebar for the add-on), then adopt the devices in
+Protect.
+
+## Install
+
+Pick one:
+
+| Method | For | Section |
+|---|---|---|
+| Home Assistant add-on | Home Assistant OS or Supervised | [Install (Home Assistant add-on)](#install-home-assistant-add-on) |
+| Proxmox LXC | a Proxmox VE node | [Deploy (Proxmox LXC)](#deploy-proxmox-lxc) |
+| Docker | any other Linux Docker host, Synology | [Deploy (Docker)](#deploy-docker) |
+
+Every method needs SSH enabled in UniFi OS: on first start SuperBridge copies
+the parts of Protect's code it needs from your console, since none of it ships
+here. All three give the gateway its own identity, so run only one per console.
+
+```sh
+git clone https://github.com/mpreissner/superbridge.git
+```
 
 **Chime only:** untick *Enabled* on the admin SuperLink page and only the
 chime is offered to Protect. The gateway's services (`https`, `ws-listener`,
@@ -58,6 +77,34 @@ your own NVR at install time and writes `/opt/superbridge/kdf/mod*.js`,
 `/opt/superbridge/crypto_helper/mod*.js` and `/opt/superbridge/protect_js.json`.
 They must never be committed. `kdf/kdf_cli.js` and `crypto_helper/e_func.js`
 are our own wrappers and are tracked.
+
+## Install (Home Assistant add-on)
+
+The add-on runs SuperBridge on the HA host itself and connects to HA through
+the Supervisor, so there's no URL or token to enter. For now it is installed
+as a local add-on and built on your HA machine:
+
+1. Assemble it into the host's `/addons` folder. From the **Terminal & SSH**
+   add-on:
+
+   ```sh
+   git clone https://github.com/mpreissner/superbridge.git
+   superbridge/ha-addon/build.sh /addons/superbridge
+   ```
+
+   Or run `ha-addon/build.sh` on any machine with git and bash, and copy the
+   resulting `superbridge` folder into the `addons` share (Samba add-on).
+2. Settings → Add-ons → Add-on Store → ⋮ → **Check for updates**. SuperBridge
+   appears under *Local add-ons*. Install it (the build takes a few minutes).
+3. Set `console_ip` and the console SSH login, start it, and open
+   **SuperBridge** in the sidebar.
+
+The add-on shares the HA host's IP. It listens on offset ports and redirects
+only the console's traffic from Protect's fixed ports to them, so it doesn't
+collide with a reverse proxy or Music Assistant. If the console is on another
+VLAN, the firewall must let the console reach the HA host on TCP 443, 8381,
+8571, 8080 and UDP 10001. Details, ports and limits:
+[add-on docs](ha-addon/superbridge/DOCS.md).
 
 ## Deploy (Proxmox LXC)
 
@@ -206,7 +253,6 @@ Docker Desktop on Mac or Windows isn't supported.
 
 ## Not yet
 
-- Home Assistant add-on.
 - Glass break "When armed" against an armed Protect alarm system (untested).
 
 ## Loop prevention
