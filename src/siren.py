@@ -48,6 +48,12 @@ MIN_CLIP_SECONDS = 1
 TICK_SECONDS = 0.5
 FLASH_SECONDS = 3  # strobe: on/off this often while the light control runs
 MAX_AUDIO_FILES = 20
+TEST_SOUND_SECONDS = 6   # admin "Test siren sound"
+TEST_LIGHT_SECONDS = 10  # admin "Test strobe": a few on/off flashes
+COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
+# Attributes that put a colour light back the way it was, by color_mode.
+_RESTORE_COLOR_ATTR = {"color_temp": "color_temp_kelvin", "hs": "hs_color", "xy": "xy_color",
+                       "rgb": "rgb_color", "rgbw": "rgbw_color", "rgbww": "rgbww_color"}
 # Our own fallback when Protect sent no usable melody: a slow hi-lo.
 FALLBACK_RTTTL = ":d=4,o=6,b=100:a,e,a,e"
 
@@ -242,18 +248,19 @@ _active = {}  # mac -> _Siren
 class _Siren:
     """Runs one device's alarm until its sound and light deadlines pass."""
 
-    def __init__(self, mac, roles, volumes=None):
-        self.mac = mac
-        self.set_roles(roles, volumes)
+    def __init__(self, mac, roles, volumes=None, colors=None, test=False):
+        self.mac, self.test = mac, test
+        self.set_roles(roles, volumes, colors)
         self.sound_until = self.light_until = 0.0
         self.volume, self.rtttl = 100, None
         self.sounding = self.lit = False
-        self.restore, self.light_was_on = {}, False
+        self.restore, self.light_was_on, self.light_restore = {}, False, {}
         self.light_on, self.next_flash = False, 0.0
         self.clip_secs, self.played_at, self.seen_playing = 0, 0.0, False
 
-    def set_roles(self, roles, volumes=None):
+    def set_roles(self, roles, volumes=None, colors=None):
         roles = roles or {}
+        self.light_rgb = hex_to_rgb((colors or {}).get("light"))
         self.players = split_entities(roles.get("primary"))
         self.max_volume = {}
         for p, v in (volumes or {}).items():
@@ -267,7 +274,7 @@ class _Siren:
     def run(self):
         try:
             while True:
-                if not _still_present(self.mac):
+                if not self.test and not _still_present(self.mac):
                     with _lock:
                         if self.sound_until or self.light_until:
                             _log(f"  siren {self.mac}: unpublished, silencing")
@@ -358,10 +365,16 @@ class _Siren:
         domain = self.siren_entity.split(".", 1)[0]
         _call(domain, service, {"entity_id": self.siren_entity}, f"{domain}.{service}")
 
-    def _switch_light(self, on):
+    def _switch_light(self, on, extra=None):
         domain = self.light_entity.split(".", 1)[0]
         service = "turn_on" if on else "turn_off"
-        _call(domain, service, {"entity_id": self.light_entity}, f"{domain}.{service}")
+        data = {"entity_id": self.light_entity}
+        if on and domain == "light":
+            if extra is not None:
+                data.update(extra)
+            elif self.light_rgb:
+                data["rgb_color"] = self.light_rgb
+        _call(domain, service, data, f"{domain}.{service}")
         self.light_on, self.next_flash = on, time.time() + FLASH_SECONDS
 
     def _begin_light(self):
@@ -370,7 +383,10 @@ class _Siren:
         self.lit = True
         if not self.light_entity:
             return
-        self.light_was_on = _state(self.light_entity).get("state") == "on"
+        state = _state(self.light_entity)
+        self.light_was_on = state.get("state") == "on"
+        self.light_restore = (light_restore_data(state.get("attributes") or {})
+                              if self.light_was_on and self.light_rgb else {})
         _log(f"  siren {self.mac}: flashing {self.light_entity} every {FLASH_SECONDS} s"
              + (" (was on)" if self.light_was_on else ""))
         self._switch_light(not self.light_was_on)
@@ -384,8 +400,36 @@ class _Siren:
             return
         _log(f"  siren {self.mac}: light {self.light_entity} back "
              + ("on" if self.light_was_on else "off"))
-        if self.light_on != self.light_was_on:
+        if self.light_was_on and self.light_rgb:
+            # Flashing changed its colour: put colour and brightness back.
+            self._switch_light(True, extra=self.light_restore)
+        elif self.light_on != self.light_was_on:
             self._switch_light(self.light_was_on)
+
+
+def hex_to_rgb(value):
+    """[r, g, b] from '#rrggbb', or None."""
+    m = re.fullmatch(r"#([0-9a-fA-F]{6})", str(value or ""))
+    return [int(m.group(1)[i:i + 2], 16) for i in (0, 2, 4)] if m else None
+
+
+def supports_color(state):
+    """Whether an HA light can be set to an RGB colour."""
+    if not str(state.get("entity_id", "")).startswith("light."):
+        return False
+    modes = (state.get("attributes") or {}).get("supported_color_modes") or []
+    return bool(COLOR_MODES & set(modes))
+
+
+def light_restore_data(attrs):
+    """turn_on data that puts a light back to its colour and brightness."""
+    out = {}
+    if attrs.get("brightness") is not None:
+        out["brightness"] = attrs["brightness"]
+    key = _RESTORE_COLOR_ATTR.get(attrs.get("color_mode"))
+    if key and attrs.get(key) is not None:
+        out[key] = attrs[key]
+    return out
 
 
 def _still_present(mac):
@@ -396,10 +440,11 @@ def _still_present(mac):
         return True
 
 
-def handle_set(mac, roles, props, stored, volumes=None):
+def handle_set(mac, roles, props, stored, volumes=None, colors=None):
     """Act on an applied siren PROPERTY_SET. props: [(pid, ch, value bytes)];
     stored: the device's stored props ({"37": hex, ...}) after the SET;
-    volumes: each speaker's maximum volume, {entity_id: 0-100}."""
+    volumes: each speaker's maximum volume, {entity_id: 0-100};
+    colors: {"light": "#rrggbb"} for a colour strobe."""
     by_pid = {pid: value for pid, ch, value in props if ch == 0}
     sound = by_pid.get(PROP_ALARM_SOUND_CONTROL)
     light = by_pid.get(PROP_ALARM_LIGHT_CONTROL)
@@ -414,9 +459,9 @@ def handle_set(mac, roles, props, stored, volumes=None):
         s = _active.get(mac)
         new = s is None
         if new:
-            s = _Siren(mac, roles, volumes)
+            s = _Siren(mac, roles, volumes, colors)
         else:
-            s.set_roles(roles, volumes)
+            s.set_roles(roles, volumes, colors)
         if sound is not None:
             on, volume, secs = decode_sound_control(sound)
             if on and secs > 0:
@@ -431,6 +476,29 @@ def handle_set(mac, roles, props, stored, volumes=None):
             on, secs = decode_light_control(light)
             s.light_until = now + secs if on and secs > 0 else 0.0
         if new and (s.sound_until > now or s.light_until > now):
+            _active[mac] = s
+            threading.Thread(target=s.run, daemon=True).start()
+
+
+def test(kind, key, roles, volumes=None, colors=None, rtttl=None):
+    """Admin test: kind "sound" plays the melody on the speakers at their
+    max volume for TEST_SOUND_SECONDS; "strobe" flashes the light for
+    TEST_LIGHT_SECONDS. key names the test so a second click renews it."""
+    mac = f"test-{kind}-{key}"
+    with _lock:
+        now = time.time()
+        s = _active.get(mac)
+        new = s is None
+        if new:
+            s = _Siren(mac, roles, volumes, colors, test=True)
+        else:
+            s.set_roles(roles, volumes, colors)
+        if kind == "sound":
+            s.sound_until, s.volume, s.rtttl = now + TEST_SOUND_SECONDS, 100, rtttl
+        else:
+            s.light_until = now + TEST_LIGHT_SECONDS
+        _log(f"  siren test {kind} ({key}): {roles}")
+        if new:
             _active[mac] = s
             threading.Thread(target=s.run, daemon=True).start()
 

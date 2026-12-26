@@ -172,8 +172,10 @@ SUPERLINK_TEMPLATES = {
         "roles": {
             # volume: each checked speaker gets a max-volume slider, seeded
             # from its current level (stored in the device's "volumes").
+            # test: the admin shows a button that tries the role out
+            # (siren.test); color: a colour picker when the light can do RGB.
             "primary": {"label": "Speakers", "required": False, "multi": True, "volume": True,
-                        "match": [("media_player", None)]},
+                        "test": "sound", "match": [("media_player", None)]},
             # Integrations expose a siren either in the siren domain (ZHA,
             # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
             # (ring-mqtt, Konnected, deCONZ). Never an alarm panel: triggering
@@ -182,6 +184,7 @@ SUPERLINK_TEMPLATES = {
                       "match": [("siren", None), ("switch", None)],
                       "prefer": ("siren", {"siren", "alarm", "bell", "horn", "buzzer", "klaxon"})},
             "light": {"label": "Strobe light (light, light switch or outlet)", "required": False,
+                      "test": "strobe", "color": True,
                       "match": [("light", None), ("switch", None)]},
         },
     },
@@ -350,6 +353,7 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices):
             "state": s.get("state", ""),
             "in_use": in_use.get(eid, []),
             "volume": current_volume(s),
+            "color": supports_color(s),
         })
     return {"candidates": out, "filtered": filtered, "total_available": len(pool)}
 
@@ -364,6 +368,29 @@ def current_volume(state):
         return max(0, min(100, round(float(level) * 100)))
     except (TypeError, ValueError):
         return None
+
+
+COLOR_MODES = {"hs", "xy", "rgb", "rgbw", "rgbww"}
+HEX_COLOR = re.compile(r"#[0-9a-f]{6}")
+
+
+def supports_color(state):
+    """Whether an HA light can be set to an RGB colour (same test as siren.py)."""
+    if not state["entity_id"].startswith("light."):
+        return False
+    modes = state.get("attributes", {}).get("supported_color_modes") or []
+    return bool(COLOR_MODES & set(modes))
+
+
+def colors_from_form(superlink_type, form, roles):
+    """{role_key: "#rrggbb"} from color_<key> fields of colour roles that
+    have an entity mapped; blank means keep the light's own colour."""
+    out = {}
+    for role_key, role in SUPERLINK_TEMPLATES[superlink_type]["roles"].items():
+        val = form.get(f"color_{role_key}", "").strip().lower()
+        if role.get("color") and roles.get(role_key) and HEX_COLOR.fullmatch(val):
+            out[role_key] = val
+    return out
 
 
 def volumes_from_form(superlink_type, form, roles):
@@ -384,6 +411,32 @@ def volumes_from_form(superlink_type, form, roles):
                 out[entity_id] = max(0, min(100, int(raw[entity_id])))
             except (KeyError, TypeError, ValueError):
                 pass
+    return out
+
+
+TEST_LABELS = {"sound": "Test siren sound", "strobe": "Test strobe"}
+
+
+def filter_box_html(widget_id):
+    return (f'<input type="search" class="role-filter" id="{widget_id}-filter" '
+            f'placeholder="Filter by name or entity id" oninput="filterRoleSoon(\'{widget_id}\')">')
+
+
+def role_extras_html(widget_id, role, device_id, color):
+    """Colour picker and test button after a role's widget (mirrored in
+    roleExtrasHtml for the create dialog)."""
+    out = ""
+    if role.get("color"):
+        checked = " checked" if color else ""
+        out += (f'<div class="color-pick" id="{widget_id}-color" hidden>'
+                f'<label class="inline"><input type="checkbox"{checked}> Flash in this colour</label> '
+                f'<input type="color" value="{html.escape(color or "#ff0000")}">'
+                f'<span class="hint">Unchecked: the light keeps its own colour.</span></div>')
+    if role.get("test"):
+        out += (f'<div class="test-row"><button class="btn small" type="button" '
+                f'onclick="testRole(\'{widget_id}\',\'{role["test"]}\',\'{device_id}\')">'
+                f'{TEST_LABELS[role["test"]]}</button> '
+                f'<span class="hint" id="{widget_id}-testmsg"></span></div>')
     return out
 
 
@@ -500,6 +553,13 @@ details.multi .menu{position:absolute;z-index:10;left:0;right:0;margin-top:.25re
 details.multi label.opt{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}
 details.multi label.opt:hover{background:var(--accent-soft)}
 .vols{max-width:480px;margin-top:.4rem}
+.role-filter{display:block;width:100%;max-width:480px;margin-bottom:.3rem;padding:.3rem .5rem;font-size:.82rem}
+.color-pick{display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;margin-top:.4rem;font-size:.85rem}
+.color-pick[hidden]{display:none}
+.color-pick input[type=color]{width:2.4rem;height:1.6rem;padding:0;border:1px solid var(--border);border-radius:4px}
+.test-row{margin-top:.4rem}
+.ent-tools{display:flex;gap:.6rem;align-items:center;flex-wrap:wrap;margin-bottom:.6rem}
+.ent-tools input[type=search]{flex:1;min-width:220px;max-width:420px}
 .vol-row{display:flex;align-items:center;gap:.6rem;padding:.2rem 0;font-size:.86rem}
 .vol-row .vol-name{flex:0 0 160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .vol-row input[type=range]{flex:1}
@@ -507,6 +567,22 @@ details.multi label.opt:hover{background:var(--accent-soft)}
 </style></head><body>
 """
 PAGE_FOOT = "</body></html>"
+
+ENTITY_FILTER_JS = r"""
+<script>
+function filterEntities(){
+  var words = document.getElementById('ent-filter').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  var shown = 0;
+  document.querySelectorAll('tr.ent').forEach(function(tr){
+    var hay = tr.textContent.toLowerCase();
+    var ok = words.every(function(w){ return hay.indexOf(w) >= 0; });
+    tr.style.display = ok ? '' : 'none';
+    if (ok) shown++;
+  });
+  document.getElementById('ent-count').textContent = shown + ' shown';
+}
+</script>
+"""
 
 # Shared client-side logic for ranked-candidate role pickers. Used by both
 # the "create device" dialog (name typed live) and each existing device
@@ -516,8 +592,9 @@ CANDIDATE_JS = r"""
 function optionHtml(c, currentValue){
   var used = c.in_use && c.in_use.length ? " [in use: " + c.in_use.join(", ") + "]" : "";
   var sel = (c.entity_id === currentValue) ? " selected" : "";
+  var color = c.color ? ' data-color="1"' : '';
   var label = c.friendly_name + " (" + c.entity_id + ") = " + c.state + used;
-  return '<option value="' + c.entity_id.replace(/"/g,'&quot;') + '"' + sel + '>' + label.replace(/</g,'&lt;') + '</option>';
+  return '<option value="' + c.entity_id.replace(/"/g,'&quot;') + '"' + sel + color + '>' + label.replace(/</g,'&lt;') + '</option>';
 }
 
 function fetchCandidates(type, role, name, all, cb){
@@ -613,7 +690,78 @@ function volumesValue(el){
 }
 function roleValue(el){ return el.tagName === 'DETAILS' ? multiValue(el) : el.value; }
 function fillRole(el, data, current){
+  el._data = data; el._all = null;
+  var f = document.getElementById(el.id + '-filter');
+  if (f && f.value.trim()) applyFilter(el, current); else renderRole(el, data, current);
+}
+function renderRole(el, data, current){
   if (el.tagName === 'DETAILS') populateMulti(el, data, current); else populateSelect(el, data, current);
+  updateColor(el);
+}
+// Filter box: narrows a role's choices to entities whose name or id holds
+// every typed word, searching all candidates for the role, not just the
+// ranked top matches. Chosen entities always stay listed.
+var filterTimers = {};
+function filterRoleSoon(id){
+  clearTimeout(filterTimers[id]);
+  filterTimers[id] = setTimeout(function(){
+    var el = document.getElementById(id);
+    if (el) applyFilter(el, roleValue(el) || el.dataset.current || '');
+  }, 200);
+}
+function applyFilter(el, current){
+  var f = document.getElementById(el.id + '-filter');
+  var q = f ? f.value.trim().toLowerCase() : '';
+  if (!q){ if (el._data) renderRole(el, el._data, current); return; }
+  var words = q.split(/\s+/);
+  var show = function(all){
+    var hits = all.candidates.filter(function(c){
+      var hay = (c.friendly_name + ' ' + c.entity_id).toLowerCase();
+      return words.every(function(w){ return hay.indexOf(w) >= 0; });
+    });
+    renderRole(el, {candidates: hits, filtered: true, total_available: all.total_available}, current);
+    if (el.tagName === 'DETAILS') el.open = true;
+  };
+  if (el._all) show(el._all);
+  else fetchCandidates(el.dataset.type, el.dataset.role, '', true, function(d){ el._all = d; show(d); });
+}
+function filterBoxHtml(id){
+  return '<input type="search" class="role-filter" id="' + id + '-filter" placeholder="Filter by name or entity id" oninput="filterRoleSoon(\'' + id + '\')">';
+}
+// Colour strobe: shown when the chosen light supports RGB.
+function colorBox(el){ return el && el.id ? document.getElementById(el.id + '-color') : null; }
+function updateColor(el){
+  var box = colorBox(el); if (!box || el.tagName !== 'SELECT') return;
+  var opt = el.options[el.selectedIndex];
+  box.hidden = !(opt && opt.dataset.color === '1');
+}
+function colorValue(el){
+  var box = colorBox(el);
+  if (!box || box.hidden || !box.querySelector('input[type=checkbox]').checked) return '';
+  return box.querySelector('input[type=color]').value;
+}
+var TEST_LABELS = {sound: 'Test siren sound', strobe: 'Test strobe'};
+function roleExtrasHtml(id, r, deviceId){
+  var out = '';
+  if (r.color) out += '<div class="color-pick" id="' + id + '-color" hidden><label class="inline"><input type="checkbox"> Flash in this colour</label> '
+    + '<input type="color" value="#ff0000"><span class="hint">Unchecked: the light keeps its own colour.</span></div>';
+  if (r.test) out += '<div class="test-row"><button class="btn small" type="button" onclick="testRole(\'' + id + '\',\'' + r.test + '\',\'' + deviceId + '\')">'
+    + TEST_LABELS[r.test] + '</button> <span class="hint" id="' + id + '-testmsg"></span></div>';
+  return out;
+}
+// Test buttons try the current, possibly unsaved, choices.
+function testRole(id, kind, deviceId){
+  var el = document.getElementById(id), msg = document.getElementById(id + '-testmsg');
+  var params = {kind: kind, device_id: deviceId, entities: roleValue(el),
+                volumes: volBox(el) ? volumesValue(el) : '', color: colorValue(el)};
+  msg.textContent = 'Starting...';
+  fetch('/siren/test', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
+    .then(function(r){ return r.json(); })
+    .then(function(res){
+      msg.textContent = res.ok ? (kind === 'sound' ? 'Playing at each speaker\'s max volume for ' : 'Flashing for ') + res.seconds + ' s.'
+                               : 'Not started: ' + res.error;
+    })
+    .catch(function(){ msg.textContent = 'Test failed.'; });
 }
 </script>
 """
@@ -690,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
             self.chime_save(form)
         elif parsed.path == "/chime/test":
             self.chime_test(form)
+        elif parsed.path == "/siren/test":
+            self.siren_test(form)
         elif parsed.path == "/devices/rename":
             devices = load_devices()
             for d in devices:
@@ -710,7 +860,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         roles = [{"key": k, "label": r["label"], "required": r["required"],
                   "multi": bool(r.get("multi")),
-                  "volume": bool(r.get("volume"))} for k, r in tmpl["roles"].items()]
+                  "volume": bool(r.get("volume")), "color": bool(r.get("color")),
+                  "test": r.get("test", "")} for k, r in tmpl["roles"].items()]
         self._send_json({"roles": roles, "label": tmpl["label"], "note": require_any_note(st)})
 
     def api_candidates(self, query):
@@ -747,6 +898,7 @@ class Handler(BaseHTTPRequestHandler):
             "superlink_type": st,
             "roles": roles,
             "volumes": volumes_from_form(st, form, roles),
+            "colors": colors_from_form(st, form, roles),
             "published": published,
         })
         save_devices(devices)
@@ -766,6 +918,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         target["roles"] = roles
         target["volumes"] = volumes_from_form(target["superlink_type"], form, roles)
+        target["colors"] = colors_from_form(target["superlink_type"], form, roles)
         target["published"] = published
         save_devices(devices)
         self._send_json({"ok": True})
@@ -833,7 +986,7 @@ class Handler(BaseHTTPRequestHandler):
                 used_note = f'<div class="counts">in use: {html.escape(", ".join(in_use[entity_id]))}</div>'
 
             rows.append(f"""
-<tr>
+<tr class="ent">
   <td><code>{html.escape(entity_id)}</code></td>
   <td>{html.escape(friendly)}</td>
   <td><code>{html.escape(s.get('state',''))}</code></td>
@@ -842,7 +995,9 @@ class Handler(BaseHTTPRequestHandler):
 </tr>""")
 
         domain_opts = ['<option value="">All mappable domains</option>']
-        for d in ("binary_sensor", "sensor", "cover", "media_player"):
+        mappable = sorted({dom for t in SUPERLINK_TEMPLATES.values() for r in t["roles"].values()
+                           for dom, _ in r["match"]})
+        for d in mappable:
             sel = "selected" if d == domain_filter else ""
             domain_opts.append(f'<option value="{d}" {sel}>{d}</option>')
 
@@ -852,8 +1007,10 @@ class Handler(BaseHTTPRequestHandler):
 <p class="counts">{total_seen} of {len(states)} entities can fill some SuperLink role; the rest (almanac, backup, voltage/energy
 sensors, etc.) are hidden. This is a reference list - go to <a href="/devices">Devices</a> to actually assign entities to a
 device; each device's own "Desired entity not shown here" search covers this same list, filtered to its type/role.</p>
-<form method="get" action="/entities">
+<form method="get" action="/entities" class="ent-tools">
   <select name="domain" onchange="this.form.submit()">{''.join(domain_opts)}</select>
+  <input type="search" id="ent-filter" placeholder="Filter by name, entity id, state or role" oninput="filterEntities()" autofocus>
+  <span class="counts" id="ent-count">{len(rows)} shown</span>
 </form>
 <div class="table-wrap">
 <table>
@@ -861,7 +1018,7 @@ device; each device's own "Desired entity not shown here" search covers this sam
 {''.join(rows)}
 </table>
 </div>
-""" + PAGE_FOOT
+""" + ENTITY_FILTER_JS + PAGE_FOOT
         self._send(body)
 
     def page_devices(self):
@@ -891,7 +1048,9 @@ device; each device's own "Desired entity not shown here" search covers this sam
                         widget = (widget.replace("<details ", f'<details data-volumes="{html.escape(vols)}" ', 1)
                                   + f'<div class="vols" id="sel-{widget_id}-vols"></div>')
                 else:
-                    widget = f'<select {attrs}></select>'
+                    widget = f'<select {attrs} onchange="updateColor(this)"></select>'
+                widget = filter_box_html(f"sel-{widget_id}") + widget + role_extras_html(
+                    f"sel-{widget_id}", role, d["id"], d.get("colors", {}).get(role_key, ""))
                 role_rows.append(f"""<div class="role-row">
   <div class="role-label">{html.escape(role["label"])}{req}</div>
   <div class="role-body">
@@ -946,11 +1105,12 @@ function reloadCardRole(widgetId, deviceId, role, type){
 }
 function saveDevice(deviceId){
   var card = document.getElementById('card-' + deviceId);
-  var selects = card.querySelectorAll('[id^="sel-' + deviceId + '__"]');
+  var selects = card.querySelectorAll('select[id^="sel-' + deviceId + '__"], details[id^="sel-' + deviceId + '__"]');
   var params = {device_id: deviceId, published: document.getElementById('pub-' + deviceId).checked ? '1' : '0'};
   selects.forEach(function(sel){
     params['role_' + sel.dataset.role] = roleValue(sel);
     if (volBox(sel)) params['volumes_' + sel.dataset.role] = volumesValue(sel);
+    if (colorBox(sel)) params['color_' + sel.dataset.role] = colorValue(sel);
   });
   var msg = document.getElementById('savemsg-' + deviceId);
   msg.textContent = 'Saving...';
@@ -980,9 +1140,11 @@ function onTypeChange(){
       return '<div class="role-row">'
         + '<div class="role-label">' + r.label + req + '</div>'
         + '<div class="role-body">'
-        + (r.multi ? '<details class="multi" id="cd-role-' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>'
+        + filterBoxHtml('cd-role-' + r.key)
+        + (r.multi ? '<details class="multi" id="cd-role-' + r.key + '" data-type="' + type + '" data-role="' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>'
                      + (r.volume ? '<div class="vols" id="cd-role-' + r.key + '-vols"></div>' : '')
-                   : '<select id="cd-role-' + r.key + '"></select>')
+                   : '<select id="cd-role-' + r.key + '" data-type="' + type + '" data-role="' + r.key + '" onchange="updateColor(this)"></select>')
+        + roleExtrasHtml('cd-role-' + r.key, r, '')
         + '<label class="inline"><input type="checkbox" id="cd-wide-' + r.key + '" onchange="reloadCreateCandidates(\\'' + r.key + '\\')"> Desired entity not shown here - search all entities</label>'
         + '<div class="hint" id="cd-hint-' + r.key + '"></div>'
         + '</div></div>';
@@ -1020,6 +1182,7 @@ function submitCreateDevice(){
     var el = document.getElementById('cd-role-' + r.key);
     params['role_' + r.key] = roleValue(el);
     if (volBox(el)) params['volumes_' + r.key] = volumesValue(el);
+    if (colorBox(el)) params['color_' + r.key] = colorValue(el);
   });
   fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
     .then(function(r){ return r.json(); })
@@ -1108,6 +1271,47 @@ to search the full list of entities that could fill that role.</p>
         threading.Thread(target=chime.play_track, args=(track_no,),
                          kwargs={"repeat": 1}, daemon=True).start()
         self._send_json({"ok": True})
+
+    def siren_test(self, form):
+        """Try a siren's speakers or strobe with the form's current (maybe
+        unsaved) choices. The melody is the one Protect last sent this
+        device, else the fallback tone."""
+        kind = form.get("kind", "")
+        if kind == "sound":
+            entities = [e for e in split_role(form.get("entities")) if e.startswith("media_player.")]
+            roles = {"primary": ",".join(entities)}
+        elif kind == "strobe":
+            entities = [e for e in split_role(form.get("entities"))
+                        if e.startswith(("light.", "switch."))][:1]
+            roles = {"light": ",".join(entities)}
+        else:
+            self._send_json({"ok": False, "error": "unknown test"}, status=400)
+            return
+        if not entities:
+            self._send_json({"ok": False, "error": "choose an entity first"}, status=400)
+            return
+        try:
+            raw = json.loads(form.get("volumes") or "{}")
+        except ValueError:
+            raw = {}
+        volumes = {}
+        for e in entities:
+            try:
+                volumes[e] = max(0, min(100, int(raw[e])))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass
+        color = form.get("color", "").strip().lower()
+        colors = {"light": color} if HEX_COLOR.fullmatch(color) else {}
+        device_id = form.get("device_id", "")
+        rtttl = stored_siren_rtttl(device_id) if kind == "sound" else None
+        try:
+            import siren  # deferred: needs the gateway env, only on the CT
+        except Exception as e:
+            self._send_json({"ok": False, "error": f"siren module unavailable: {e}"}, status=500)
+            return
+        siren.test(kind, device_id or "new", roles, volumes, colors, rtttl)
+        self._send_json({"ok": True, "seconds": siren.TEST_SOUND_SECONDS if kind == "sound"
+                         else siren.TEST_LIGHT_SECONDS})
 
     def page_chime(self, query):
         cfg = load_chime_config()
@@ -1213,6 +1417,22 @@ CHIME_RINGTONE_PORT = 8098
 
 
 CHIME_NAME_MAX = 64
+
+
+LORA_SENSORS_FILE = "/opt/superbridge/lora_sensors.json"
+
+
+def stored_siren_rtttl(device_id):
+    """The melody Protect last configured on this siren, or None."""
+    if not re.fullmatch(r"[0-9a-f]{8}", device_id or ""):
+        return None
+    entry = _load_json(LORA_SENSORS_FILE, {}).get(("0253" + device_id).upper(), {})
+    raw = entry.get("props", {}).get("37")
+    try:
+        value = bytes.fromhex(raw) if raw else b""
+    except ValueError:
+        return None
+    return value[1:].decode("ascii", "replace") if len(value) > 1 and value[0] == 1 else None
 
 
 def load_chime_config():
