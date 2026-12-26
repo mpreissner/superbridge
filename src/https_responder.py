@@ -3,7 +3,7 @@ import http.server, ssl, json, sys, datetime, os
 
 import sb_config
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 443
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else sb_config.port("HTTPS_PORT")
 STATE_FILE = sb_config.data_path("state.json")
 
 

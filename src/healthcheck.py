@@ -11,9 +11,13 @@ import sys
 
 import sb_config
 
-TCP_LISTEN = {8080, 8099}
-GATEWAY_TCP_LISTEN = {443, 8381, 8571, 8572}  # only while the gateway is enabled
-UDP_LISTEN = {10001}
+TCP_LISTEN = ("CHIME_API_PORT", "ADMIN_PORT")
+GATEWAY_TCP_LISTEN = ("HTTPS_PORT", "WS_LISTENER_PORT", "LORA_PORT", "CONTROL_PORT")  # gateway on only
+UDP_LISTEN = ("DISCOVERY_PORT",)
+
+
+def _ports(names):
+    return {sb_config.port(n) for n in names}
 
 
 def _sockets(path):
@@ -39,9 +43,9 @@ def main():
     listening = {p for p, _, st in tcp if st == "0A"}
     udp = {p for p, _, _ in _sockets("/proc/net/udp")}
     gateway = sb_config.gateway_enabled()
-    want_tcp = TCP_LISTEN | (GATEWAY_TCP_LISTEN if gateway else set())
+    want_tcp = _ports(TCP_LISTEN) | (_ports(GATEWAY_TCP_LISTEN) if gateway else set())
     problems = [f"tcp {p}" for p in sorted(want_tcp - listening)]
-    problems += [f"udp {p}" for p in sorted(UDP_LISTEN - udp)]
+    problems += [f"udp {p}" for p in sorted(_ports(UDP_LISTEN) - udp)]
 
     try:
         with open(sb_config.data_path("state.json")) as f:
@@ -51,8 +55,10 @@ def main():
     if gateway and adopted:
         console = sb_config.env("CONSOLE_IP", "")
         port = int(sb_config.env("CONSOLE_PORT", "7442"))
-        want = f"{_hex_ip(console)}:{port:04X}"
-        if not any(r == want and st == "01" for _, r, st in tcp):
+        want = f"{_hex_ip(console)}:{port:04X}" if console.count(".") == 3 else None
+        if want is None:
+            problems.append(f"CONSOLE_IP not found in {sb_config.ENV_FILE}")
+        elif not any(r == want and st == "01" for _, r, st in tcp):
             problems.append(f"no connection to console {console}:{port}")
 
     if problems:

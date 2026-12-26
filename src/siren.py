@@ -33,7 +33,7 @@ import sb_config
 BASE = sb_config.DATA_DIR
 HA_CONFIG_FILE = f"{BASE}/ha_config.json"
 AUDIO_DIR = f"{BASE}/siren_audio"
-SIREN_AUDIO_PORT = 8097  # plain HTTP: HA media players fetch the tone here
+SIREN_AUDIO_PORT = sb_config.port("SIREN_AUDIO_PORT")  # plain HTTP: HA media players fetch the tone here
 GATEWAY_IP = sb_config.env("GATEWAY_IP")
 
 PROP_ALARM_SOUND_CONTROL = 36

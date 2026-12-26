@@ -685,7 +685,7 @@ def encode_property_report(message_tag: int, props) -> bytes:
     return bytes([MSG_PROPERTY_REPORT, message_tag]) + body
 
 BIND_HOST = "0.0.0.0"
-BIND_PORT = 8571
+BIND_PORT = sb_config.port("LORA_PORT")  # Protect dials 8571; the add-on redirects it here
 CERT = sb_config.data_path("cert.pem")
 KEY = sb_config.data_path("key.pem")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -717,6 +717,9 @@ def make_ssl_context():
     ctx.use_privatekey_file(KEY)
     ctx.set_verify(SSL.VERIFY_PEER, _always_accept_verify_callback)
     return ctx
+
+
+DEBUG = sb_config.debug()
 
 
 def log(msg):
@@ -842,11 +845,13 @@ def decode_ws_frames(buf, peer, on_text=None, on_binary=None, on_ping=None):
                 text = payload.decode("utf-8", "replace")
             except Exception:
                 text = repr(payload)
-            log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={text}")
+            if DEBUG:
+                log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={text}")
             if on_text is not None:
                 on_text(text)
         elif opcode == 0x2:
-            log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={payload!r}")
+            if DEBUG:
+                log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={payload!r}")
             if on_binary is not None:
                 on_binary(payload)
         elif opcode == 0x8:
@@ -859,7 +864,7 @@ def decode_ws_frames(buf, peer, on_text=None, on_binary=None, on_ping=None):
             if on_ping is not None:
                 on_ping(payload)
         else:
-            log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)} payload={payload!r}")
+            log(f"  [{peer}] WS frame fin={fin} op={opname} len={len(payload)}")
 
 
 def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
@@ -1138,8 +1143,10 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
             result, controller_secret_plaintext, verify_error = handshake.handle_authorize(
                 params, nvr_client_cert_der
             )
-            log(f"  [{peer}] RPC: authorize - decoded controller secret plaintext="
-                f"{controller_secret_plaintext.hex() if controller_secret_plaintext else None} "
+            secret = "<redacted>" if controller_secret_plaintext else None
+            if DEBUG and controller_secret_plaintext:
+                secret = controller_secret_plaintext.hex()
+            log(f"  [{peer}] RPC: authorize - controller secret={secret} "
                 f"verify_error={verify_error!r}")
     except Exception as e:
         log(f"  [{peer}] RPC: {method} handler raised {e!r}")
@@ -1164,7 +1171,10 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
     frame = build_ws_frame(reply_payload, opcode=0x2)
     try:
         _retry_ssl_io(lambda: tls.sendall(frame))
-        log(f"  [{peer}] RPC: {method} -> sent reply header={reply_header} body={result}")
+        if DEBUG:
+            log(f"  [{peer}] RPC: {method} -> sent reply header={reply_header} body={result}")
+        else:
+            log(f"  [{peer}] RPC: {method} -> sent reply")
     except Exception as e:
         log(f"  [{peer}] RPC: failed to send {method} reply: {e!r}")
         return
@@ -1187,7 +1197,10 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
         try:
             event_frame = build_event_frame("messageReceived", sendmessage_reply_event)
             _retry_ssl_io(lambda: tls.sendall(event_frame))
-            log(f"  [{peer}] EVENT: sent messageReceived body={sendmessage_reply_event}")
+            if DEBUG:
+                log(f"  [{peer}] EVENT: sent messageReceived body={sendmessage_reply_event}")
+            else:
+                log(f"  [{peer}] EVENT: sent messageReceived")
         except Exception as e:
             log(f"  [{peer}] EVENT: failed to send messageReceived: {e!r}")
 
@@ -1389,7 +1402,7 @@ def _announce_new_devices_loop():
             log(f"  announce loop error: {e!r}")
 
 
-CONTROL_HOST, CONTROL_PORT = "127.0.0.1", 8572
+CONTROL_HOST, CONTROL_PORT = "127.0.0.1", sb_config.port("CONTROL_PORT")
 CONTROL_FIELDS = {
     "entry_open": bool, "tamper": bool, "battery": int, "battery_low": bool,
     "motion": bool, "leak": bool, "leak_ext": bool, "temp": float, "humidity": int,

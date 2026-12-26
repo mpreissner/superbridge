@@ -15,7 +15,8 @@ from cryptography.hazmat.primitives.serialization import Encoding
 
 import sb_config
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8381
+DEBUG = sb_config.debug()
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else sb_config.port("WS_LISTENER_PORT")
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PROCESS_START_TIME = time.time()
 FIRMWARE_VERSION = "2.2.0"
@@ -200,7 +201,8 @@ def handle(raw_conn, addr):
                     break
                 fin, opcode, payload, consumed = result
                 buf = buf[consumed:]
-                log(f"  frame fin={fin} opcode={opcode} len={len(payload)} payload={payload[:500]!r}")
+                if DEBUG:
+                    log(f"  frame fin={fin} opcode={opcode} len={len(payload)} payload={payload[:500]!r}")
                 if opcode == 0x8:
                     log("  close frame received")
                     conn.close()
@@ -212,8 +214,9 @@ def handle(raw_conn, addr):
                     log("  replied pong")
                 if opcode == 0x2:
                     subs = decode_submessages(payload)
-                    for mtype, flag, body in subs:
-                        log(f"    submsg type={mtype} flag={flag} body={body!r}")
+                    if DEBUG:
+                        for mtype, flag, body in subs:
+                            log(f"    submsg type={mtype} flag={flag} body={body!r}")
                     # Each RPC message is exactly two submessages: a type=1 header
                     # {id,type,action,...} and a type=2 body (the action's params).
                     if len(subs) >= 2 and subs[0][0] == 1 and subs[1][0] == 2:
@@ -241,7 +244,10 @@ def handle(raw_conn, addr):
                                 + encode_submsg(2, body_bytes)
                             )
                             conn.sendall(encode_ws_frame(0x2, frame_payload))
-                            log(f"    replied {action} header={header_bytes!r} body={body_bytes!r}")
+                            if DEBUG:
+                                log(f"    replied {action} header={header_bytes!r} body={body_bytes!r}")
+                            else:
+                                log(f"    replied {action}")
 
                         if req_header.get("type") == "request" and action == "bridgeInfoGet":
                             bridge_info_id = os.urandom(16).hex()
@@ -274,7 +280,7 @@ def handle(raw_conn, addr):
                                 state["session_key"] = session_key
                                 secret_ct = T(OUR_CERT_FINGERPRINT, MAGIC_I + 1, session_key)
                                 send_response({"secret": base64.b64encode(secret_ct).decode()})
-                                log(f"    computed session key for clientID={nvr_anonymous_device_id}")
+                                log("    computed session key")
                             except Exception as e:
                                 log(f"    authSecret handshake failed: {e!r}")
 

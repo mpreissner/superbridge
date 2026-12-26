@@ -528,7 +528,7 @@ refresh_gateway_ip() {
     stored=$(sed -n 's/^GATEWAY_MAC=//p' "$ENV_FILE")
     dev=$(ip -4 route get "$CONSOLE_IP" | sed -n 's/.* dev \([^ ]*\).*/\1/p')
     now=$(cat "/sys/class/net/$dev/address" 2>/dev/null || true)
-    if [[ -n $now && ${now,,} != "${stored,,}" ]]; then
+    if [[ -z ${SUPERBRIDGE_ADDON:-} && -n $now && ${now,,} != "${stored,,}" ]]; then
         log "note: interface MAC $now differs from the stored GATEWAY_MAC $stored (pin mac_address in compose to keep them equal)"
     fi
 }
@@ -567,7 +567,8 @@ do_container_init() {
     fi
     nvr_ssh_close
     ensure_cert
-    [[ -f "$APP/ha_config.json" ]] || write_ha_config
+    # The add-on's token comes from the Supervisor and is rewritten every start.
+    if [[ -n ${SUPERBRIDGE_ADDON:-} || ! -f "$APP/ha_config.json" ]]; then write_ha_config; fi
     [[ -f "$APP/fw_catalog.json" ]] || refresh_catalog optional
 }
 

@@ -79,6 +79,47 @@ def env(name, default=None):
     return value
 
 
+def debug():
+    """SUPERBRIDGE_DEBUG=1 logs raw protocol frames. They carry the handshake
+    and pairing secrets, so it is off by default."""
+    return env("SUPERBRIDGE_DEBUG", "0").lower() in ("1", "true", "yes", "on")
+
+
+# Listen ports. The defaults are the fixed ports Protect and the HA speakers
+# use. The HA add-on moves the console-facing ones to offset ports and
+# redirects the console's traffic to them (port_redirect.py), and moves the
+# speaker and admin ports clear of other add-ons. What we advertise to Protect
+# never changes: only the bind does.
+PORT_DEFAULTS = {
+    "HTTPS_PORT": 443,
+    "WS_LISTENER_PORT": 8381,
+    "LORA_PORT": 8571,
+    "CHIME_API_PORT": 8080,
+    "DISCOVERY_PORT": 10001,
+    "SIREN_AUDIO_PORT": 8097,
+    "CHIME_RINGTONE_PORT": 8098,
+    "ADMIN_PORT": 8099,
+    "CONTROL_PORT": 8572,
+}
+
+
+def port(name):
+    """A listen port by env name (see PORT_DEFAULTS)."""
+    value = env(name, str(PORT_DEFAULTS[name]))
+    try:
+        n = int(value)
+    except ValueError:
+        raise RuntimeError(f"{name}={value!r} is not a port number") from None
+    if not 0 < n < 65536:
+        raise RuntimeError(f"{name}={n} is out of range")
+    return n
+
+
+def port_redirect():
+    """True in the HA add-on: console traffic reaches us through nat REDIRECT."""
+    return env("PORT_REDIRECT", "0") == "1"
+
+
 # The virtual USL Gateway (https, ws-listener, lora, ws and its discovery
 # replies) can be switched off on the admin SuperLink page, which writes
 # gateway.json. Enabled when the file is missing.

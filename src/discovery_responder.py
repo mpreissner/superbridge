@@ -27,7 +27,7 @@ import json
 
 import sb_config
 
-PORT = 10001
+PORT = sb_config.port("DISCOVERY_PORT")  # the console sends to 10001; the add-on redirects it here
 MAC = sb_config.env("GATEWAY_MAC")
 ADVERTISE_IP = sb_config.env("GATEWAY_IP")
 HOSTNAME = sb_config.env("HOSTNAME_TAG", "USL Gateway")
@@ -226,7 +226,15 @@ def main():
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("0.0.0.0", PORT))
     print(f"listening on 0.0.0.0:{PORT}", flush=True)
-    threading.Thread(target=announcer, args=(sock,), daemon=True).start()
+    # Under the add-on's nat REDIRECT, a reply from the listening socket to a
+    # redirected broadcast gets the broadcast address as its source (conntrack
+    # reverses the redirect) and the console drops it. Protect takes replies
+    # from any source, so send from a second socket with an ephemeral port.
+    out = sock
+    if sb_config.port_redirect():
+        out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        print("port redirect on: replying from a separate socket", flush=True)
+    threading.Thread(target=announcer, args=(out,), daemon=True).start()
     while True:
         data, addr = sock.recvfrom(2048)
         replies = []
@@ -243,7 +251,7 @@ def main():
             print(f"ignored {len(data)}B from {addr}: {data.hex()}", flush=True)
             continue
         for who, reply in replies:
-            sock.sendto(reply, addr)
+            out.sendto(reply, addr)
             print(f"replied {who} cmd={reply[1]} to {addr} ({len(reply)}B)", flush=True)
 
 

@@ -42,8 +42,8 @@ HA_CONFIG_FILE = f"{BASE}/ha_config.json"
 RINGTONE_DIR = f"{BASE}/ringtones"
 RINGTONE_INDEX = f"{RINGTONE_DIR}/index.json"
 
-API_PORT = 8080
-RINGTONE_PORT = 8098  # plain HTTP: HA media players fetch ringtones from here
+API_PORT = sb_config.port("CHIME_API_PORT")  # Protect dials 8080; the add-on redirects it here
+RINGTONE_PORT = sb_config.port("CHIME_RINGTONE_PORT")  # plain HTTP: HA media players fetch ringtones from here
 RINGTONE_MIN_TRACK, RINGTONE_MAX_TRACK = 1, 10  # Protect: 1-4 built-in, 5-10 custom
 RINGTONE_MAX_BYTES = 5 * 1024 * 1024
 CONSOLE_IP = sb_config.env("CONSOLE_IP")

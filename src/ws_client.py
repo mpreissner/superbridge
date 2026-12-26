@@ -81,6 +81,9 @@ _AIPORT_MAX_BACKOFF_S = 30.0
 _AIPORT_STABLE_SECONDS = 10.0
 
 
+DEBUG = sb_config.debug()
+
+
 def log(msg):
     ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
     print(f"{ts} {msg}", flush=True)
@@ -239,7 +242,7 @@ def connect_and_handshake(host, port, state, mac=MAC):
     {"adopted": bool, "token": str|None} dict (mutated/persisted on adoption)."""
     adopted = bool(state.get("adopted"))
     token = state.get("token")
-    log(f"=== dialing {host}:{port} as secure_transfer client (mac={mac}, adopted={adopted}, token={token}) ===")
+    log(f"=== dialing {host}:{port} as secure_transfer client (mac={mac}, adopted={adopted}, token={'set' if token else None}) ===")
     raw = socket.create_connection((host, port), timeout=10)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
@@ -308,7 +311,8 @@ def connect_and_handshake(host, port, state, mac=MAC):
         }
         raw_bytes = json.dumps(frame, separators=(",", ":")).encode("utf-8")
         conn.sendall(encode_ws_frame(0x1, raw_bytes))
-        log(f"  sent {function_name} msgId={mid} inResponseTo={in_response_to} payload={json.dumps(payload)[:300]}")
+        extra = f" payload={json.dumps(payload)[:300]}" if DEBUG else ""
+        log(f"  sent {function_name} msgId={mid} inResponseTo={in_response_to}{extra}")
         return mid
 
     def dispatch_rpc(fn, payload):
@@ -420,7 +424,8 @@ def connect_and_handshake(host, port, state, mac=MAC):
                 in_response_to = msg.get("inResponseTo") or 0
                 resp_expected = bool(msg.get("responseExpected"))
                 msg_payload = msg.get("payload") or {}
-                log(f"  recv functionName={fn!r} msgId={msg_id} inResponseTo={in_response_to} payload={json.dumps(msg_payload)[:400]}")
+                extra = f" payload={json.dumps(msg_payload)[:400]}" if DEBUG else ""
+                log(f"  recv functionName={fn!r} msgId={msg_id} inResponseTo={in_response_to}{extra}")
 
                 if in_response_to:
                     if fn == "ubnt_avclient_timeSync":

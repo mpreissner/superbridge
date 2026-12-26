@@ -47,7 +47,10 @@ HA_CONFIG_FILE = sb_config.data_path("ha_config.json")
 ENTITY_MAP_FILE = sb_config.data_path("entity_map.json")
 CHIME_CONFIG_FILE = sb_config.data_path("chime.json")
 CHIME_STATE_FILE = sb_config.data_path("chime_state.json")
-PORT = 8099
+PORT = sb_config.port("ADMIN_PORT")
+# The HA add-on shares the host's network, so the admin port is on the LAN:
+# it only answers the Supervisor's ingress proxy there.
+ALLOW = set(filter(None, sb_config.env("ADMIN_ALLOW", "").replace(",", " ").split()))
 
 # Sentinel role value meaning "no HA entity backs this slot - synthesize a
 # plausible value instead" (only offered for roles with "synthesizable": True,
@@ -598,6 +601,28 @@ def roles_from_form(superlink_type, form):
     return roles
 
 
+HA_FORM_HTML = """<form method="post" action="/ha/config">
+  <p>Home Assistant base URL<br>
+  <input type="text" name="base_url" value="{base_url}" placeholder="http://homeassistant.local:8123"></p>
+  <p>Long-lived access token<br>
+  <input type="password" name="token" value="{token}"></p>
+  <button class="btn" type="submit">Save &amp; Test</button>
+</form>"""
+
+MANAGED_HA_HTML = """<p>Running as a Home Assistant add-on: the connection is managed by the
+Supervisor and needs no setup.</p>"""
+
+
+def ha_managed():
+    """In the HA add-on the Supervisor provides the HA connection."""
+    return bool(os.environ.get("SUPERVISOR_TOKEN"))
+
+
+# Behind HA ingress every page is served under /api/hassio_ingress/<token>/,
+# so absolute links, form actions and fetch() URLs get that prefix.
+_ABS_URL = re.compile(r"""(href=|action=|fetch\(|url = )(["'])/""")
+_INGRESS_PATH = re.compile(r"(/[A-Za-z0-9_.-]+)*")
+
 PAGE_HEAD = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><title>SuperBridge Admin</title>
 <style>
@@ -942,6 +967,9 @@ class Handler(BaseHTTPRequestHandler):
             if name:
                 body = body.replace("<title>SuperBridge Admin</title>",
                                     f"<title>SuperBridge Admin · {html.escape(name)}</title>", 1)
+        prefix = self.ingress_prefix()
+        if prefix and isinstance(body, str) and content_type.startswith("text/html"):
+            body = _ABS_URL.sub(lambda m: m.group(1) + m.group(2) + prefix + "/", body)
         body = body.encode("utf-8") if isinstance(body, str) else body
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -960,10 +988,24 @@ class Handler(BaseHTTPRequestHandler):
         self.form_multi = urllib.parse.parse_qs(raw, keep_blank_values=True)
         return {k: v[0] for k, v in self.form_multi.items()}
 
+    def ingress_prefix(self):
+        """The path HA ingress serves us under (X-Ingress-Path, set by the
+        Supervisor), or "" when reached directly."""
+        prefix = (self.headers.get("X-Ingress-Path") or "").rstrip("/")
+        return prefix if _INGRESS_PATH.fullmatch(prefix) else ""
+
     def redirect(self, location):
         self.send_response(303)
-        self.send_header("Location", location)
+        self.send_header("Location", self.ingress_prefix() + location)
         self.end_headers()
+
+    def parse_request(self):
+        if not super().parse_request():
+            return False
+        if ALLOW and self.client_address[0] not in ALLOW:
+            self.send_error(403, "Open SuperBridge from the Home Assistant sidebar")
+            return False
+        return True
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -986,7 +1028,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
         form = self._read_form()
-        if parsed.path == "/ha/config":
+        if parsed.path == "/ha/config" and ha_managed():
+            self.redirect("/")  # the add-on's connection belongs to the Supervisor
+        elif parsed.path == "/ha/config":
             save_ha_config({"base_url": form.get("base_url", "").strip(), "token": form.get("token", "").strip()})
             self.redirect("/")
         elif parsed.path == "/devices/create_full":
@@ -1097,6 +1141,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def page_settings(self):
         cfg = load_ha_config()
+        managed = ha_managed()
         status_html = ""
         if cfg.get("base_url") and cfg.get("token"):
             try:
@@ -1109,13 +1154,8 @@ class Handler(BaseHTTPRequestHandler):
 <h1>SuperBridge &rarr; Home Assistant</h1>
 <h2>Connection</h2>
 {status_html}
-<form method="post" action="/ha/config">
-  <p>Home Assistant base URL<br>
-  <input type="text" name="base_url" value="{html.escape(cfg.get('base_url',''))}" placeholder="http://homeassistant.local:8123"></p>
-  <p>Long-lived access token<br>
-  <input type="password" name="token" value="{html.escape(cfg.get('token',''))}"></p>
-  <button class="btn" type="submit">Save &amp; Test</button>
-</form>
+{MANAGED_HA_HTML if managed else HA_FORM_HTML.format(base_url=html.escape(cfg.get('base_url', '')),
+                                                  token=html.escape(cfg.get('token', '')))}
 <p><a href="/devices">&rarr; Create SuperLink devices</a> once connected.</p>
 """ + PAGE_FOOT
         self._send(body)
@@ -1619,7 +1659,7 @@ function testTrack(n, btn){{
 
 
 CHIME_RINGTONE_DIR = sb_config.data_path("ringtones")
-CHIME_RINGTONE_PORT = 8098
+CHIME_RINGTONE_PORT = sb_config.port("CHIME_RINGTONE_PORT")
 
 
 CHIME_NAME_MAX = 64

@@ -49,7 +49,11 @@ class _WS:
             s = ssl.create_default_context().wrap_socket(s, server_hostname=host)
         self.s, self.buf = s, b""
         key = base64.b64encode(os.urandom(16)).decode()
-        s.sendall((f"GET /api/websocket HTTP/1.1\r\nHost: {host}:{port}\r\n"
+        # The Supervisor's proxy (http://supervisor/core, in the HA add-on)
+        # serves the websocket at /core/websocket, HA itself at /api/websocket.
+        base = u.path.rstrip("/")
+        path = base + "/websocket" if base.endswith("/core") else base + "/api/websocket"
+        s.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         while b"\r\n\r\n" not in self.buf:
