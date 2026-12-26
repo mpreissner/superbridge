@@ -31,6 +31,7 @@ LINKED_TYPES = {
     "water_leak": 44690,   # USL-Environmental-US (leak is its LEAK_DETECTED)
     "smoke_co": 44694,     # USL-Smoke-US (smoke + CO alarms)
     "siren": 44698,        # USL-Siren-US (played on HA speakers, siren.py)
+    "glass_break": 44712,  # USL-GlassBreak-US (latched until cleared in Protect)
 }
 
 # Test sensors: advertised like published devices but backed by no HA
@@ -101,6 +102,7 @@ DEFINING_ROLES = {
     44694: ("primary", "co"),                              # smoke, CO
     44690: ("primary", "leak_ext", "temperature", "humidity", "illuminance"),
     44698: ("primary", "siren"),                           # speakers, HA siren
+    44712: ("primary",),                                   # glass break
 }
 UNAVAILABLE = (None, "unavailable", "unknown")
 # Garage door cover state -> contact open. A moving door is not secure.
@@ -151,6 +153,8 @@ def read_device_state(cfg, device):
     r = _Reader(cfg)
     binary = {44692: (("primary", "entry_open"), ("tamper", "tamper")),
               44707: (("primary", "motion"), ("tamper", "tamper")),
+              # Raw HA state; lora_gateway latches the off -> on edge.
+              44712: (("primary", "glass_break"), ("motion", "motion"), ("tamper", "tamper")),
               44690: (("primary", "leak"), ("leak_ext", "leak_ext")),
               44694: (("tamper", "tamper"), ("fault", "smoke_fault"),
                       ("co_fault", "co_fault"), ("clean", "smoke_clean"),

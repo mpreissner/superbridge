@@ -77,7 +77,7 @@ SUPERLINK_TEMPLATES = {
                                  ("binary_sensor", None)]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
-            "battery_low": {"label": "Battery low", "required": False,
+            "battery_low": {"label": "Battery low (only if no battery % entity)", "required": False,
                             "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
@@ -92,7 +92,7 @@ SUPERLINK_TEMPLATES = {
                        "match": [("binary_sensor", {"tamper"})]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
-            "battery_low": {"label": "Battery low", "required": False,
+            "battery_low": {"label": "Battery low (only if no battery % entity)", "required": False,
                             "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
@@ -119,7 +119,7 @@ SUPERLINK_TEMPLATES = {
                             "match": [("sensor", {"illuminance"})]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
-            "battery_low": {"label": "Battery low", "required": False,
+            "battery_low": {"label": "Battery low (only if no battery % entity)", "required": False,
                             "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
@@ -147,7 +147,7 @@ SUPERLINK_TEMPLATES = {
                             "match": [("binary_sensor", {"problem"})]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
-            "battery_low": {"label": "Battery low", "required": False,
+            "battery_low": {"label": "Battery low (only if no battery % entity)", "required": False,
                             "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
@@ -156,10 +156,21 @@ SUPERLINK_TEMPLATES = {
     "glass_break": {
         "label": "Glass Break Sensor",
         "roles": {
-            "primary": {"label": "Vibration/glass break detected", "required": True,
-                        "match": [("binary_sensor", {"vibration", "sound"})]},
+            # Integrations give glass break sensors no common device_class
+            # (sound, vibration, safety, tamper, none), so the name decides:
+            # only entities called glass are listed ("search all" lists every
+            # binary sensor that isn't diagnostic or hidden).
+            "primary": {"label": "Glass break detected", "required": True,
+                        "match": [("binary_sensor", None)], "pick": "glass"},
+            # The real unit has a PIR too; Protect raises its motion events.
+            "motion": {"label": "Motion detected", "required": False,
+                       "match": [("binary_sensor", {"motion"})]},
+            "tamper": {"label": "Tamper", "required": False,
+                       "match": [("binary_sensor", {"tamper"})]},
             "battery": {"label": "Battery", "required": False,
                         "match": [("sensor", {"battery"})]},
+            "battery_low": {"label": "Battery low (only if no battery % entity)", "required": False,
+                            "match": [("binary_sensor", {"battery"})]},
             "signal": {"label": "Signal strength", "required": False, "synthesizable": True,
                        "match": [("sensor", {"signal_strength"})]},
         },
@@ -267,9 +278,11 @@ def matching_roles(entity_id, attrs):
     templates. Empty means the entity cannot represent any part of any
     SuperLink device."""
     out = []
+    state = {"entity_id": entity_id, "attributes": attrs}
     for st, tmpl in SUPERLINK_TEMPLATES.items():
         for role_key, role in tmpl["roles"].items():
-            if role_match(entity_id, attrs, role["match"]):
+            if role_match(entity_id, attrs, role["match"]) and (
+                    not role.get("pick") or pick_entity(role["pick"], state, {})):
                 out.append((st, role_key))
     return out
 
@@ -346,6 +359,7 @@ STROBE_WORDS = {"light", "lights", "lamp", "lamps", "strobe", "flood", "floodlig
 NEVER_WORDS = {"panic", "breaker", "pdu", "ups", "usb", "poe"}
 NEVER_PLATFORMS = {"unifi", "unifiprotect", "span_panel", "span_ebus"}
 INDICATOR_WORDS = {"indicator", "ledbar"}  # switch status LEDs, not lamps
+GLASS_WORDS = {"glass", "glassbreak"}
 
 
 def pick_entity(pick, state, reg, wide=False):
@@ -363,6 +377,8 @@ def pick_entity(pick, state, reg, wide=False):
         return True
     if pick == "siren":
         return domain == "siren" or bool(words & SIREN_WORDS)
+    if pick == "glass":
+        return bool(words & GLASS_WORDS)
     if pick == "strobe":
         if domain == "light":
             return not words & INDICATOR_WORDS
