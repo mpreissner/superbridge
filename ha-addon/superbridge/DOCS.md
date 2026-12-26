@@ -102,3 +102,9 @@ too if you restrict it.
 - The admin UI only answers through the sidebar. Port 18099 refuses other
   clients.
 - Protect updates can break SuperBridge until it is updated.
+
+## Trademarks
+
+UniFi, UniFi Protect, SuperLink and Ubiquiti are trademarks of Ubiquiti Inc.
+SuperBridge is an independent project, not affiliated with, endorsed by or
+sponsored by Ubiquiti. It contains no Ubiquiti code or firmware.

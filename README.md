@@ -295,3 +295,8 @@ Assistant's Protect-integration copy of each SuperBridge sensor.
 MIT; see [LICENSE](LICENSE). The license covers this repository's code only:
 the Protect code SuperBridge copies from your console at install time stays
 Ubiquiti's and is never redistributed.
+
+UniFi, UniFi Protect, SuperLink and Ubiquiti are trademarks of Ubiquiti Inc.
+They are used here only to describe what SuperBridge works with. SuperBridge
+is an independent project, not affiliated with, endorsed by or sponsored by
+Ubiquiti.
