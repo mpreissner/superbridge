@@ -1,7 +1,18 @@
 #!/usr/bin/env python3
-import http.server, ssl, json, sys, datetime
+import http.server, ssl, json, sys, datetime, os
 
-PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 443
+import sb_config
+
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else sb_config.port("HTTPS_PORT")
+STATE_FILE = sb_config.data_path("state.json")
+
+
+def _is_adopted():
+    try:
+        with open(STATE_FILE) as f:
+            return bool(json.load(f).get("adopted"))
+    except (OSError, ValueError):
+        return False
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def _log(self, method):
@@ -15,18 +26,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
             print(f"  {k}: {v}", flush=True)
         if body:
             print(f"  BODY: {body[:2000]!r}", flush=True)
+        return body
 
     def do_GET(self):
         self._log("GET")
         resp = {
-            "mac": "0200005342aa",
-            "host": "192.168.1.20",
+            "mac": sb_config.env("GATEWAY_MAC").replace(":", "").lower(),
+            "host": sb_config.env("GATEWAY_IP"),
             "type": "UP-SuperLink-US",
             "name": "USL Gateway",
             "model": "USL-GW",
             "firmwareVersion": "1.10.0",
-            "deviceId": "6b2d43c302306803e40fa722",
-            "isAdopted": False,
+            "deviceId": sb_config.identity("HTTPS")[0],
+            "isAdopted": _is_adopted(),
             "isAdopting": False,
             "systemId": "0xae90",
         }
@@ -38,17 +50,35 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_POST(self):
-        self._log("POST")
+        body = self._log("POST")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
         self.wfile.write(b"{}")
+        if self.path.rstrip("/").endswith("/manage"):
+            store_adoption_token(body)
+
+
+def store_adoption_token(body):
+    # A real device treats every /manage as a fresh adoption: drop any prior
+    # adopted state and redial the controller presenting the new one-time token.
+    try:
+        token = json.loads(body)["mgmt"]["token"]
+    except (ValueError, KeyError, TypeError):
+        print("  /manage without mgmt.token; ignoring", flush=True)
+        return
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"adopted": False, "token": token}, f)
+    os.replace(tmp, STATE_FILE)
+    print(f"  stored adoption token in {STATE_FILE}; restarting superbridge-ws", flush=True)
+    sb_config.restart_services("ws")
 
     def log_message(self, fmt, *args):
         pass
 
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+ctx.load_cert_chain(sb_config.data_path("cert.pem"), sb_config.data_path("key.pem"))
 
 httpd = http.server.HTTPServer(("0.0.0.0", PORT), Handler)
 httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)

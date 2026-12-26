@@ -1,0 +1,35 @@
+# macvlan, with Home Assistant on the same Docker host. A macvlan container
+# cannot talk to its own host, so a second (bridge) network carries traffic to
+# HA: set HA_URL=http://host.docker.internal:8123. The LAN stays the default
+# route (gw_priority needs Docker Compose 2.33+ and Docker Engine 28+).
+services:
+  superbridge:
+    image: ghcr.io/mpreissner/superbridge:latest
+    # To run this checkout's code instead: comment out image, uncomment build.
+    # build: ../..
+    container_name: superbridge
+    restart: unless-stopped
+    env_file: superbridge.env
+    volumes:
+      - ./data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      lan:
+        ipv4_address: 192.168.1.250
+        mac_address: "02:53:42:00:00:01"
+        gw_priority: 1
+      host_link: {}
+
+networks:
+  lan:
+    driver: macvlan
+    driver_opts:
+      parent: eth0
+    ipam:
+      config:
+        - subnet: 192.168.1.0/24
+          gateway: 192.168.1.1
+          ip_range: 192.168.1.248/29
+  host_link:
+    driver: bridge

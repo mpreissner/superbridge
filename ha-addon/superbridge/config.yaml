@@ -1,0 +1,46 @@
+name: SuperBridge
+version: "0.6.0"
+slug: superbridge
+description: Virtual UniFi SuperLink gateway, sirens and chime for UniFi Protect
+url: https://github.com/mpreissner/superbridge
+# Prebuilt by .github/workflows/images.yml; the Supervisor pulls image:version.
+image: ghcr.io/mpreissner/superbridge-{arch}
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+# Protect and the speakers need the add-on on the host's IP (see DOCS.md).
+host_network: true
+privileged:
+  - NET_ADMIN
+homeassistant_api: true
+ingress: true
+ingress_port: 18099
+panel_icon: mdi:shield-home
+panel_title: SuperBridge
+options:
+  console_ip: ""
+  nvr_ssh_user: root
+  nvr_ssh_password: ""
+  https_port: 20443
+  ws_listener_port: 28381
+  lora_port: 28571
+  chime_api_port: 28080
+  discovery_port: 30001
+  siren_audio_port: 18097
+  chime_ringtone_port: 18098
+  control_port: 28572
+schema:
+  console_ip: str
+  nvr_ssh_user: str
+  nvr_ssh_password: password
+  https_port: port
+  ws_listener_port: port
+  lora_port: port
+  chime_api_port: port
+  discovery_port: port
+  siren_audio_port: port
+  chime_ringtone_port: port
+  control_port: port

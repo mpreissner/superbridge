@@ -1,0 +1,18 @@
+[Unit]
+Description=SuperBridge UniFi discovery responder (UDP 10001)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/superbridge/superbridge.env
+Type=simple
+ExecStart=/usr/bin/python3 /opt/superbridge/discovery_responder.py
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/opt/superbridge/discovery_responder.log
+StandardError=append:/opt/superbridge/discovery_responder.log
+
+[Install]
+WantedBy=multi-user.target

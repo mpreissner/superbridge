@@ -1,0 +1,133 @@
+# Container images: per-arch images for the HA add-on and a multi-arch image
+# for Docker. See docs/specs/ghcr-images.md.
+name: images
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"   # weekly rebuild of the latest release (Debian fixes)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository_owner }}
+
+jobs:
+  pr-build:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+
+  release:
+    # Which tag to build: the pushed one, or the latest release for the
+    # weekly/manual rebuild.
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    outputs:
+      ref: ${{ steps.pick.outputs.ref }}
+      version: ${{ steps.pick.outputs.version }}
+    steps:
+      - id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          PUSHED: ${{ github.ref_name }}
+        run: |
+          if [[ $EVENT == push ]]; then
+            tag=$PUSHED
+          else
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          fi
+          [[ $tag =~ ^v[0-9]+(\.[0-9]+)*$ ]] || { echo "bad tag: $tag"; exit 1; }
+          echo "ref=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.pick.outputs.ref }}
+          persist-credentials: false
+      - name: Tag, VERSION and add-on version agree
+        env:
+          VERSION_WANTED: ${{ steps.pick.outputs.version }}
+        run: |
+          [[ $(cat VERSION) == "$VERSION_WANTED" ]] || { echo "VERSION is $(cat VERSION)"; exit 1; }
+          grep -qx "version: \"$VERSION_WANTED\"" ha-addon/superbridge/config.yaml \
+            || { echo "config.yaml version differs"; exit 1; }
+
+  build:
+    needs: release
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release.outputs.ref }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          pull: true
+          push: true
+          provenance: false
+          tags: ${{ env.REGISTRY }}/superbridge-${{ matrix.arch }}:${{ needs.release.outputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.release.outputs.version }}
+            io.hass.type=addon
+            io.hass.arch=${{ matrix.arch }}
+            io.hass.version=${{ needs.release.outputs.version }}
+
+  multiarch:
+    needs: [release, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Combine the per-arch images
+        env:
+          V: ${{ needs.release.outputs.version }}
+        run: |
+          docker buildx imagetools create \
+            -t "$REGISTRY/superbridge:$V" -t "$REGISTRY/superbridge:latest" \
+            "$REGISTRY/superbridge-amd64:$V" "$REGISTRY/superbridge-aarch64:$V"
+          docker buildx imagetools inspect "$REGISTRY/superbridge:$V"

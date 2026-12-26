@@ -1,0 +1,15 @@
+# Host networking: simplest, but SuperBridge then needs these ports free on the
+# host: TCP 443, 8080, 8097, 8098, 8099, 8381, 8571, 127.0.0.1:8572 and UDP
+# 10001. It refuses to start, naming the port, if one is taken (a reverse
+# proxy on 443 or the UniFi Network application on 8080/10001 are common).
+services:
+  superbridge:
+    image: ghcr.io/mpreissner/superbridge:latest
+    # To run this checkout's code instead: comment out image, uncomment build.
+    # build: ../..
+    container_name: superbridge
+    restart: unless-stopped
+    network_mode: host
+    env_file: superbridge.env
+    volumes:
+      - ./data:/data

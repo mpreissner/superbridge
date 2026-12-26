@@ -10,3 +10,9 @@ vendor/
 service.js
 .env
 __pycache__/
+
+# Extracted at install time from the user's own Protect install (deploy/extract_protect_js.js).
+# Only our own wrappers (kdf_cli.js, e_func.js) are tracked.
+src/kdf/mod*.js
+src/crypto_helper/mod*.js
+protect_js.json

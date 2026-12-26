@@ -28,12 +28,14 @@ So this client now:
     (ubnt_avclient_paramAgreement, factoryReset, GetStreamList, etc.)
     per aiport.py's _dispatch_rpc.
 """
-import socket, ssl, sys, datetime, struct, json, time, os, secrets, base64, zlib, subprocess
+import socket, ssl, sys, datetime, struct, json, time, os, secrets, base64, zlib
 
-MAC = "02:00:00:53:42:f5"
+import sb_config
+
+MAC = sb_config.env("GATEWAY_MAC")
 MODEL = "UP-SuperLink-US"
 SYSID = "0xae90"
-ADVERTISE_IP = "192.168.1.20"
+ADVERTISE_IP = sb_config.env("GATEWAY_IP")
 
 # Probe step: advertise a nonzero lorabrd port so resolveLinkStationFeatureFlags
 # (service.js module 983266: hasLoraBridge = loraServicePort>0) has a reason to
@@ -49,14 +51,14 @@ LORA_BRIDGE_PORT = 8571
 # only bump this once we've actually audited that version's RPC/field surface in
 # service.js and updated dispatch_rpc/the payload builders to match it.
 FIRMWARE_VERSION = "1.23.0.0"
-DEVICE_ID = "a17e9c0e-4b6b-4e1a-9b2d-5f6c7d8e9f01"  # stable per-device id, like Keystone's store.state["device_id"]
-GUID = "6f3b6e7a-9c1d-4f2e-8a5b-1d2e3f4a5b6c"      # stable per-device GUID, like Keystone's AIPORT_GUID
+# Stable per-device id and GUID, like Keystone's store.state["device_id"] / AIPORT_GUID.
+DEVICE_ID, GUID = sb_config.identity("WS")
 
 # Persisted adopted/token state, mirroring Keystone's store.state["adopted"] /
 # store.state["management"]["token"] (aiport.py _run_loop / dispatch_rpc paramAgreement
 # handler): adopted survives process restarts, and the one-time adoption token is
 # consumed (popped) the moment Protect confirms adoption via paramAgreement.
-STATE_FILE = "/opt/superbridge/state.json"
+STATE_FILE = sb_config.data_path("state.json")
 
 
 def _load_state():
@@ -77,6 +79,9 @@ def _save_state(state):
 _AIPORT_INITIAL_BACKOFF_S = 1.0
 _AIPORT_MAX_BACKOFF_S = 30.0
 _AIPORT_STABLE_SECONDS = 10.0
+
+
+DEBUG = sb_config.debug()
 
 
 def log(msg):
@@ -237,12 +242,12 @@ def connect_and_handshake(host, port, state, mac=MAC):
     {"adopted": bool, "token": str|None} dict (mutated/persisted on adoption)."""
     adopted = bool(state.get("adopted"))
     token = state.get("token")
-    log(f"=== dialing {host}:{port} as secure_transfer client (mac={mac}, adopted={adopted}, token={token}) ===")
+    log(f"=== dialing {host}:{port} as secure_transfer client (mac={mac}, adopted={adopted}, token={'set' if token else None}) ===")
     raw = socket.create_connection((host, port), timeout=10)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    ctx.load_cert_chain("/opt/superbridge/cert.pem", "/opt/superbridge/key.pem")
+    ctx.load_cert_chain(sb_config.data_path("cert.pem"), sb_config.data_path("key.pem"))
     conn = ctx.wrap_socket(raw, server_hostname=host)
     log(f"  TLS OK: {conn.version()}")
 
@@ -306,7 +311,8 @@ def connect_and_handshake(host, port, state, mac=MAC):
         }
         raw_bytes = json.dumps(frame, separators=(",", ":")).encode("utf-8")
         conn.sendall(encode_ws_frame(0x1, raw_bytes))
-        log(f"  sent {function_name} msgId={mid} inResponseTo={in_response_to} payload={json.dumps(payload)[:300]}")
+        extra = f" payload={json.dumps(payload)[:300]}" if DEBUG else ""
+        log(f"  sent {function_name} msgId={mid} inResponseTo={in_response_to}{extra}")
         return mid
 
     def dispatch_rpc(fn, payload):
@@ -317,20 +323,29 @@ def connect_and_handshake(host, port, state, mac=MAC):
                 _save_state(state)
                 log("  *** paramAgreement received -> adoption confirmed by Protect, persisted adopted=true ***")
             return {"authToken": secrets.token_hex(16), "features": features_payload()}
-        if fn == "factoryReset":
+        if fn in ("ResetToDefaults", "factoryReset"):
+            # Protect's "Remove" sends ResetToDefaults (captured live, payload {})
+            # and logs "Factory resetting". Do a real reset: forget the adoption
+            # so discovery advertises adoptable again (it reads state.json) and we
+            # stop redialling this controller, then restart our services so no
+            # in-memory session survives. A fresh /manage token re-adopts us.
+            # Kept: ha_config.json / entity_map.json (SuperBridge's own HA
+            # integration config, not Protect state).
+            state["adopted"] = False
+            state["token"] = None
+            _save_state(state)
+            log(f"  *** {fn} received -> factory reset: state cleared, restarting services in 1s ***")
+            sb_config.restart_services("lora", "ws", delay=1)
             return {"status": "ok"}
         if fn == "Reboot":
             # Protect's UI "Restart" command (captured live: functionName='Reboot',
             # empty payload, responseExpected). Ack first, then actually restart:
-            # spawn a detached process that restarts our systemd unit a moment after
+            # spawn a detached process that restarts our service a moment after
             # this reply goes out on the wire, so the ack isn't lost when we die.
-            # Restart=always + the persisted state.json prove the daemon comes back
+            # Restart=always (or the launcher) + the persisted state.json prove the daemon comes back
             # up and reconnects still adopted, same as a real device rebooting.
             log("  *** Reboot received -> restarting superbridge-ws.service in 1s ***")
-            subprocess.Popen(
-                ["sh", "-c", "sleep 1 && systemctl restart superbridge-ws.service"],
-                start_new_session=True,
-            )
+            sb_config.restart_services("ws", delay=1)
             return {"status": "ok"}
         if fn == "GetStreamList":
             return {"list": []}
@@ -409,7 +424,8 @@ def connect_and_handshake(host, port, state, mac=MAC):
                 in_response_to = msg.get("inResponseTo") or 0
                 resp_expected = bool(msg.get("responseExpected"))
                 msg_payload = msg.get("payload") or {}
-                log(f"  recv functionName={fn!r} msgId={msg_id} inResponseTo={in_response_to} payload={json.dumps(msg_payload)[:400]}")
+                extra = f" payload={json.dumps(msg_payload)[:400]}" if DEBUG else ""
+                log(f"  recv functionName={fn!r} msgId={msg_id} inResponseTo={in_response_to}{extra}")
 
                 if in_response_to:
                     if fn == "ubnt_avclient_timeSync":
@@ -465,7 +481,8 @@ def run_forever(host, port):
 
 
 if __name__ == "__main__":
-    host, port = sys.argv[1], int(sys.argv[2])
+    host = sys.argv[1] if len(sys.argv) > 1 else sb_config.env("CONSOLE_IP")
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else int(sb_config.env("CONSOLE_PORT", "7442"))
     if len(sys.argv) > 3:
         # A fresh adoption token was supplied on the command line (e.g. just
         # copied from 443.log): store it so run_forever picks it up, overwriting

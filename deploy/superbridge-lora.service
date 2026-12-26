@@ -1,0 +1,20 @@
+[Unit]
+Description=SuperBridge LoRa gateway (ucp4 bridge server on 8571, HA-linked sensors)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/superbridge/superbridge.env
+Type=simple
+# Skipped (inactive, not failed) while the gateway is disabled in the admin UI.
+ExecCondition=/usr/bin/python3 /opt/superbridge/sb_config.py gateway-enabled
+ExecStart=/usr/bin/python3 /opt/superbridge/lora_gateway.py
+Restart=always
+RestartSec=2
+WorkingDirectory=/opt/superbridge
+Environment=PYTHONUNBUFFERED=1
+StandardOutput=append:/var/log/superbridge-lora.log
+StandardError=append:/var/log/superbridge-lora.log
+
+[Install]
+WantedBy=multi-user.target
