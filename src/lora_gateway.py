@@ -1050,7 +1050,8 @@ def dispatch_rpc(payload, peer, tls, handshake, nvr_client_cert_der):
                                 and any(p[0] in SIREN_PROPS for p in props)):
                             dev = ha_link.linked_device(mac)
                             siren.handle_set(_norm_mac(mac), dev["roles"] if dev else {},
-                                             props, stored)
+                                             props, stored,
+                                             volumes=dev.get("volumes") if dev else None)
                         echo = [p for p in props if p[0] not in SMOKE_COMMAND_PROPS]
                         if smoke:
                             echo.append((PROP_SMOKE_STATUS, 0, _default_property_value(mac, PROP_SMOKE_STATUS)))

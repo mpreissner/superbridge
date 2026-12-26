@@ -170,7 +170,9 @@ SUPERLINK_TEMPLATES = {
         "label": "Siren (speakers / HA siren)",
         "require_any": ("primary", "siren"),
         "roles": {
-            "primary": {"label": "Speakers", "required": False, "multi": True,
+            # volume: each checked speaker gets a max-volume slider, seeded
+            # from its current level (stored in the device's "volumes").
+            "primary": {"label": "Speakers", "required": False, "multi": True, "volume": True,
                         "match": [("media_player", None)]},
             # Integrations expose a siren either in the siren domain (ZHA,
             # Z-Wave JS, MQTT siren, Ring cameras) or as a plain switch
@@ -347,8 +349,42 @@ def candidate_json(states, superlink_type, role_key, name, show_all, devices):
             "friendly_name": attrs.get("friendly_name", eid),
             "state": s.get("state", ""),
             "in_use": in_use.get(eid, []),
+            "volume": current_volume(s),
         })
     return {"candidates": out, "filtered": filtered, "total_available": len(pool)}
+
+
+def current_volume(state):
+    """A media player's current volume as 0-100, or None when it reports
+    none (off or unavailable)."""
+    if not state["entity_id"].startswith("media_player."):
+        return None
+    level = state.get("attributes", {}).get("volume_level")
+    try:
+        return max(0, min(100, round(float(level) * 100)))
+    except (TypeError, ValueError):
+        return None
+
+
+def volumes_from_form(superlink_type, form, roles):
+    """{entity_id: 0-100} from volumes_<key> JSON fields of volume roles,
+    kept only for entities still mapped to that role."""
+    out = {}
+    for role_key, role in SUPERLINK_TEMPLATES[superlink_type]["roles"].items():
+        if not role.get("volume"):
+            continue
+        try:
+            raw = json.loads(form.get(f"volumes_{role_key}") or "{}")
+        except ValueError:
+            raw = {}
+        if not isinstance(raw, dict):
+            raw = {}
+        for entity_id in split_role(roles.get(role_key)):
+            try:
+                out[entity_id] = max(0, min(100, int(raw[entity_id])))
+            except (KeyError, TypeError, ValueError):
+                pass
+    return out
 
 
 def missing_roles(superlink_type, roles):
@@ -463,6 +499,11 @@ details.multi[open] summary{border-color:var(--accent)}
 details.multi .menu{position:absolute;z-index:10;left:0;right:0;margin-top:.25rem;max-height:320px;overflow:auto;background:var(--surface);border:1px solid var(--border);border-radius:6px;box-shadow:0 6px 18px rgba(16,24,40,.12);padding:.3rem 0}
 details.multi label.opt{display:flex;align-items:center;gap:.5rem;padding:.35rem .7rem;font-size:.86rem;cursor:pointer}
 details.multi label.opt:hover{background:var(--accent-soft)}
+.vols{max-width:480px;margin-top:.4rem}
+.vol-row{display:flex;align-items:center;gap:.6rem;padding:.2rem 0;font-size:.86rem}
+.vol-row .vol-name{flex:0 0 160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vol-row input[type=range]{flex:1}
+.vol-row .vol-num{flex:0 0 3rem;text-align:right;font-variant-numeric:tabular-nums}
 </style></head><body>
 """
 PAGE_FOOT = "</body></html>"
@@ -515,7 +556,7 @@ function populateMulti(el, data, currentCsv){
   var rows = data.candidates.map(function(c){
     seen[c.entity_id] = true;
     var used = c.in_use && c.in_use.length ? ' [in use: ' + c.in_use.join(', ') + ']' : '';
-    return {id: c.entity_id, short: c.friendly_name, text: c.friendly_name + ' (' + c.entity_id + ') = ' + c.state + used};
+    return {id: c.entity_id, short: c.friendly_name, vol: c.volume, text: c.friendly_name + ' (' + c.entity_id + ') = ' + c.state + used};
   });
   chosen.forEach(function(id){
     if (!seen[id]) rows.unshift({id: id, short: id, text: id + ' (current - not in these matches)'});
@@ -523,14 +564,52 @@ function populateMulti(el, data, currentCsv){
   var menu = el.querySelector('.menu');
   menu.innerHTML = rows.map(function(r){
     var on = chosen.indexOf(r.id) >= 0 ? ' checked' : '';
-    return '<label class="opt"><input type="checkbox" value="' + escAttr(r.id) + '" data-label="' + escAttr(r.short) + '"' + on + '> ' + escAttr(r.text) + '</label>';
+    var vol = (r.vol === null || r.vol === undefined) ? '' : r.vol;
+    return '<label class="opt"><input type="checkbox" value="' + escAttr(r.id) + '" data-label="' + escAttr(r.short) + '" data-vol="' + vol + '"' + on + '> ' + escAttr(r.text) + '</label>';
   }).join('') || '<span class="hint">No candidates.</span>';
   multiSummary(el);
+  renderVolumes(el);
   if (!el.dataset.wired){
     el.dataset.wired = '1';
-    el.addEventListener('change', function(){ multiSummary(el); });
+    el.addEventListener('change', function(){ multiSummary(el); renderVolumes(el); });
     document.addEventListener('click', function(e){ if (el.open && !el.contains(e.target)) el.open = false; });
   }
+}
+// Speaker volume roles: a max-volume slider per checked speaker. A speaker
+// with no saved level starts at its current volume, so adding one never
+// jumps it louder than it is now.
+var DEFAULT_VOLUME = 30;
+function volBox(el){ return el && el.id ? document.getElementById(el.id + '-vols') : null; }
+function renderVolumes(el){
+  var box = volBox(el); if (!box) return;
+  var saved = {};
+  try { saved = JSON.parse(el.dataset.volumes || '{}') || {}; } catch (e) {}
+  box.querySelectorAll('input[type=range]').forEach(function(r){ saved[r.dataset.entity] = +r.value; });
+  el.dataset.volumes = JSON.stringify(saved);
+  var checked = el.querySelectorAll('input[type=checkbox]:checked');
+  box.innerHTML = Array.prototype.map.call(checked, function(i){
+    var v = saved[i.value], note = '';
+    if (v === undefined){
+      if (i.dataset.vol !== undefined && i.dataset.vol !== ''){ v = +i.dataset.vol; note = 'its current level'; }
+      else { v = DEFAULT_VOLUME; note = 'speaker reported no level - check before saving'; }
+    }
+    return '<div class="vol-row"><span class="vol-name">' + escAttr(i.dataset.label || i.value) + '</span>'
+      + '<input type="range" min="0" max="100" step="1" value="' + v + '" data-entity="' + escAttr(i.value) + '">'
+      + '<span class="vol-num">' + v + '%</span>'
+      + (note ? '<span class="hint">' + note + '</span>' : '') + '</div>';
+  }).join('');
+  if (checked.length) box.insertAdjacentHTML('afterbegin', '<div class="hint">Max volume per speaker - Protect\'s siren volume scales within it.</div>');
+  if (!box.dataset.wired){
+    box.dataset.wired = '1';
+    box.addEventListener('input', function(e){
+      if (e.target.type === 'range') e.target.nextElementSibling.textContent = e.target.value + '%';
+    });
+  }
+}
+function volumesValue(el){
+  var out = {};
+  volBox(el).querySelectorAll('input[type=range]').forEach(function(r){ out[r.dataset.entity] = +r.value; });
+  return JSON.stringify(out);
 }
 function roleValue(el){ return el.tagName === 'DETAILS' ? multiValue(el) : el.value; }
 function fillRole(el, data, current){
@@ -630,7 +709,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"roles": [], "label": ""})
             return
         roles = [{"key": k, "label": r["label"], "required": r["required"],
-                  "multi": bool(r.get("multi"))} for k, r in tmpl["roles"].items()]
+                  "multi": bool(r.get("multi")),
+                  "volume": bool(r.get("volume"))} for k, r in tmpl["roles"].items()]
         self._send_json({"roles": roles, "label": tmpl["label"], "note": require_any_note(st)})
 
     def api_candidates(self, query):
@@ -666,6 +746,7 @@ class Handler(BaseHTTPRequestHandler):
             "name": form.get("name", "").strip() or SUPERLINK_TEMPLATES[st]["label"],
             "superlink_type": st,
             "roles": roles,
+            "volumes": volumes_from_form(st, form, roles),
             "published": published,
         })
         save_devices(devices)
@@ -684,6 +765,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send_json({"ok": False, "error": "; ".join(problems)}, status=400)
             return
         target["roles"] = roles
+        target["volumes"] = volumes_from_form(target["superlink_type"], form, roles)
         target["published"] = published
         save_devices(devices)
         self._send_json({"ok": True})
@@ -804,6 +886,10 @@ device; each device's own "Desired entity not shown here" search covers this sam
                 if role.get("multi"):
                     widget = (f'<details class="multi" {attrs}><summary>Loading...</summary>'
                               f'<div class="menu"></div></details>')
+                    if role.get("volume"):
+                        vols = json.dumps(d.get("volumes", {}))
+                        widget = (widget.replace("<details ", f'<details data-volumes="{html.escape(vols)}" ', 1)
+                                  + f'<div class="vols" id="sel-{widget_id}-vols"></div>')
                 else:
                     widget = f'<select {attrs}></select>'
                 role_rows.append(f"""<div class="role-row">
@@ -862,7 +948,10 @@ function saveDevice(deviceId){
   var card = document.getElementById('card-' + deviceId);
   var selects = card.querySelectorAll('[id^="sel-' + deviceId + '__"]');
   var params = {device_id: deviceId, published: document.getElementById('pub-' + deviceId).checked ? '1' : '0'};
-  selects.forEach(function(sel){ params['role_' + sel.dataset.role] = roleValue(sel); });
+  selects.forEach(function(sel){
+    params['role_' + sel.dataset.role] = roleValue(sel);
+    if (volBox(sel)) params['volumes_' + sel.dataset.role] = volumesValue(sel);
+  });
   var msg = document.getElementById('savemsg-' + deviceId);
   msg.textContent = 'Saving...';
   fetch('/devices/update_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
@@ -892,6 +981,7 @@ function onTypeChange(){
         + '<div class="role-label">' + r.label + req + '</div>'
         + '<div class="role-body">'
         + (r.multi ? '<details class="multi" id="cd-role-' + r.key + '"><summary>(none)</summary><div class="menu"></div></details>'
+                     + (r.volume ? '<div class="vols" id="cd-role-' + r.key + '-vols"></div>' : '')
                    : '<select id="cd-role-' + r.key + '"></select>')
         + '<label class="inline"><input type="checkbox" id="cd-wide-' + r.key + '" onchange="reloadCreateCandidates(\\'' + r.key + '\\')"> Desired entity not shown here - search all entities</label>'
         + '<div class="hint" id="cd-hint-' + r.key + '"></div>'
@@ -926,7 +1016,11 @@ function submitCreateDevice(){
   if (!type){ alert('Choose a SuperLink type first.'); return; }
   var params = {name: document.getElementById('cd-name').value, superlink_type: type,
                  published: document.getElementById('cd-published').checked ? '1' : '0'};
-  createRoles.forEach(function(r){ params['role_' + r.key] = roleValue(document.getElementById('cd-role-' + r.key)); });
+  createRoles.forEach(function(r){
+    var el = document.getElementById('cd-role-' + r.key);
+    params['role_' + r.key] = roleValue(el);
+    if (volBox(el)) params['volumes_' + r.key] = volumesValue(el);
+  });
   fetch('/devices/create_full', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(params)})
     .then(function(r){ return r.json(); })
     .then(function(res){

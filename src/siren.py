@@ -242,9 +242,9 @@ _active = {}  # mac -> _Siren
 class _Siren:
     """Runs one device's alarm until its sound and light deadlines pass."""
 
-    def __init__(self, mac, roles):
+    def __init__(self, mac, roles, volumes=None):
         self.mac = mac
-        self.set_roles(roles)
+        self.set_roles(roles, volumes)
         self.sound_until = self.light_until = 0.0
         self.volume, self.rtttl = 100, None
         self.sounding = self.lit = False
@@ -252,9 +252,15 @@ class _Siren:
         self.light_on, self.next_flash = False, 0.0
         self.clip_secs, self.played_at, self.seen_playing = 0, 0.0, False
 
-    def set_roles(self, roles):
+    def set_roles(self, roles, volumes=None):
         roles = roles or {}
         self.players = split_entities(roles.get("primary"))
+        self.max_volume = {}
+        for p, v in (volumes or {}).items():
+            try:
+                self.max_volume[p] = max(0, min(100, int(v)))
+            except (TypeError, ValueError):
+                pass
         self.siren_entity = (split_entities(roles.get("siren")) or [None])[0]
         self.light_entity = (split_entities(roles.get("light")) or [None])[0]
 
@@ -298,14 +304,22 @@ class _Siren:
         _log(f"  siren {self.mac}: sounding at volume {volume} on "
              f"{', '.join(self.players) or '(no speakers)'}"
              + (f" + {self.siren_entity}" if self.siren_entity else ""))
+        # Each speaker plays at its own maximum (set in the admin UI) scaled
+        # by Protect's siren volume, so Protect at 100 never pushes a speaker
+        # past what it was configured for. A speaker with no maximum keeps
+        # its current level.
         self.restore = {}
         for p in self.players:
+            cap = self.max_volume.get(p)
+            if cap is None:
+                _log(f"  siren {self.mac}: {p} has no max volume set; leaving its level")
+                continue
             level = (_state(p).get("attributes") or {}).get("volume_level")
             if level is not None:
                 self.restore[p] = level
-        if self.players:
-            _call("media_player", "volume_set",
-                  {"entity_id": self.players, "volume_level": volume / 100}, "volume_set")
+            target = round(cap * volume / 100) / 100
+            _call("media_player", "volume_set", {"entity_id": p, "volume_level": target},
+                  f"volume_set {p} {target:.2f}")
         if self.siren_entity:
             self._switch_siren("turn_on")
 
@@ -382,9 +396,10 @@ def _still_present(mac):
         return True
 
 
-def handle_set(mac, roles, props, stored):
+def handle_set(mac, roles, props, stored, volumes=None):
     """Act on an applied siren PROPERTY_SET. props: [(pid, ch, value bytes)];
-    stored: the device's stored props ({"37": hex, ...}) after the SET."""
+    stored: the device's stored props ({"37": hex, ...}) after the SET;
+    volumes: each speaker's maximum volume, {entity_id: 0-100}."""
     by_pid = {pid: value for pid, ch, value in props if ch == 0}
     sound = by_pid.get(PROP_ALARM_SOUND_CONTROL)
     light = by_pid.get(PROP_ALARM_LIGHT_CONTROL)
@@ -399,9 +414,9 @@ def handle_set(mac, roles, props, stored):
         s = _active.get(mac)
         new = s is None
         if new:
-            s = _Siren(mac, roles)
+            s = _Siren(mac, roles, volumes)
         else:
-            s.set_roles(roles)
+            s.set_roles(roles, volumes)
         if sound is not None:
             on, volume, secs = decode_sound_control(sound)
             if on and secs > 0:

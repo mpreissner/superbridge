@@ -64,7 +64,11 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   - The clip loops the melody for min(remaining, 30 s).
   - Serve it at `http://GATEWAY_IP:8097/siren/<hash>.wav` (SIREN_AUDIO_PORT)
     from a ThreadingHTTPServer started with the gateway.
-  - Set every mapped speaker to Protect's volume and remember the old level.
+  - Volume is capped per speaker. Each speaker has a stored max volume
+    (`volumes` on the device, entity → 0–100). It is set to
+    max × Protect's volume / 100, and its old level is remembered. A speaker
+    with no stored max keeps its current level and is not restored, so
+    SuperBridge never drives a speaker louder than someone chose.
     Play the clip, wait until playback ends, and play it again until the
     deadline.
 - **Renewal:** a SET that starts the siren while it is already sounding only
@@ -95,6 +99,11 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 
 - The `siren` template in `SUPERLINK_TEMPLATES` becomes:
   - `primary` **Speakers**: media_player, multi-select, stored comma-joined.
+    The role has a `volume` flag. The admin shows a 0–100 max-volume slider
+    for each checked speaker. A newly added speaker starts at its current HA
+    `volume_level`, or at 30 with a warning if it reports none. The device
+    is saved as `volumes_<role>` JSON; the server keeps only speakers still
+    in the role and clamps values to 0–100.
   - `siren` **HA siren (siren or switch)**: siren or switch domain,
     optional. A role `prefer` hint (domain, words) moves siren-domain
     entities and ones named siren/alarm/bell/horn/buzzer/klaxon to the top
@@ -133,6 +142,6 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   - Admin role form: multi save, require_any, in-use.
 - CT 135:
   - Publish a siren mapped to a speaker, then adopt it in Protect.
-  - Run Test sound and check the speaker plays about 5 s and its volume is
-    restored.
+  - Run Test sound and check the speaker plays about 5 s at about
+    max × Protect volume, and its volume is restored.
   - Play until stopped, then stop: playback ends.
