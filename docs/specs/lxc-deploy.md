@@ -23,7 +23,7 @@ Out of scope here: Docker, the HA add-on, bare-metal/VM installs. The in-contain
 | Units | 7 × `superbridge-*.service` | repo `deploy/` |
 | TLS identity | `cert.pem`/`key.pem`, self-signed `CN=USL Gateway`, **1-year expiry (Dec 2027)** | generated at install |
 | Gateway identity | MAC, advertise IP, GUID, device ID: **hardcoded** in `discovery_responder.py`, `ws_client.py`, and `/etc/default/superbridge-announce` | generated at install → `/etc/superbridge/superbridge.env` |
-| Console IP | hardcoded in `superbridge-ws.service` (`192.168.1.10`) and announce env | prompted |
+| Console IP | hardcoded in `superbridge-ws.service` (e.g. `192.168.1.10`) and announce env | prompted |
 | Protect constants | `BRIDGE_HANDSHAKE_SALT`, `MAGIC_I`: **currently in source** | extracted from `service.js` → `protect_js.json` |
 | Protect JS | `kdf/` (`kdf_cli.js`, `mod999558_wrapped.js`, `mod552818_wrapped.js`), `crypto_helper/` (`e_func.js`, `mod*_body.js`) | **extracted from the NVR's** `/usr/share/unifi-protect/app/service.js` |
 | HA link | `ha_config.json` `{base_url, token}` | prompted (optional; can be set in the admin UI on :8099 later) |
@@ -258,7 +258,7 @@ On a new deploy, failing the WS check alone is a warning, not a failure: the CT 
 - `shellcheck` on both scripts.
 - `extract_protect_js.js`: run against the NVR's real `service.js`. The output must be byte-identical (after wrapping) to the live host's `kdf/` and `crypto_helper/`. Also run it against a copy with the IDs renamed, to exercise the anchor fallback.
 - Fresh deploy on the cluster into a test VLAN. Adopt in Protect and confirm the test sensors come up.
-- Upgrade of the current hand-built CT (192.168.1.20, legacy path).
+- Upgrade of the current hand-built CT (legacy path).
   - It must keep adoption and every adopted sensor: Protect shows no re-adopt and no sensor offline beyond the restart.
   - Take a manual `pct snapshot` before the first run.
 - Failure paths: wrong NVR password, unreachable NVR, killed mid-install then re-run, failed health check → rollback.
@@ -295,7 +295,7 @@ Where the build differs from the plan above, the build wins:
 - `install.sh --packages` in Debian 13 with `--network none` (clean failure naming the cause) and with network (installs, then "already installed").
 - Network hop with a stubbed `pct`: mirror check fails on the Protect net, `stop → set → start` onto the install net with the same hwaddr, check passes, and the final `net0` is restored byte-for-byte.
 - Fresh deploy on a real PVE 9 node (2026-12-25): built on a temporary install network, moved to a Protect VLAN without internet, adopted in Protect. HA on another VLAN needed the CT → HA firewall rule, as the closing notes say. Adopts with a single `DEVICE_ID`/`GUID` for every service.
-- Legacy upgrade of CT 135 (192.168.1.20): identity migrated unchanged, Protect JS re-extracted (anchor path), missing `sshpass` installed, snapshot taken, every health check passed, leftovers removed.
+- Legacy upgrade of CT 135: identity migrated unchanged, Protect JS re-extracted (anchor path), missing `sshpass` installed, snapshot taken, every health check passed, leftovers removed.
 
 ### Not yet verified
 
