@@ -38,6 +38,9 @@ Every method needs SSH enabled in UniFi OS: on first start SuperBridge copies
 the parts of Protect's code it needs from your console, since none of it ships
 here. All three give the gateway its own identity, so run only one per console.
 
+The add-on and Docker use prebuilt images from GitHub's container registry;
+the Proxmox LXC installs from a checkout:
+
 ```sh
 git clone https://github.com/mpreissner/superbridge.git
 ```
@@ -81,23 +84,19 @@ are our own wrappers and are tracked.
 ## Install (Home Assistant add-on)
 
 The add-on runs SuperBridge on the HA host itself and connects to HA through
-the Supervisor, so there's no URL or token to enter. For now it is installed
-as a local add-on and built on your HA machine:
+the Supervisor, so there's no URL or token to enter.
 
-1. Assemble it into the host's `/addons` folder. From the **Terminal & SSH**
-   add-on:
-
-   ```sh
-   git clone https://github.com/mpreissner/superbridge.git
-   superbridge/ha-addon/build.sh /addons/superbridge
-   ```
-
-   Or run `ha-addon/build.sh` on any machine with git and bash, and copy the
-   resulting `superbridge` folder into the `addons` share (Samba add-on).
-2. Settings → Add-ons → Add-on Store → ⋮ → **Check for updates**. SuperBridge
-   appears under *Local add-ons*. Install it (the build takes a few minutes).
+1. Settings → Add-ons → Add-on Store → ⋮ → **Repositories**, and add
+   `https://github.com/mpreissner/superbridge#main` (`#main` follows
+   releases; without it you get the development branch).
+2. Install **SuperBridge** from the store. It pulls a prebuilt image for
+   amd64 or aarch64.
 3. Set `console_ip` and the console SSH login, start it, and open
    **SuperBridge** in the sidebar.
+
+Updates show up in the store like any other add-on. To run unreleased code
+instead, `ha-addon/build.sh /addons/superbridge` assembles a local add-on that
+builds on the HA machine; see the [add-on docs](ha-addon/superbridge/DOCS.md).
 
 The add-on shares the HA host's IP. It listens on offset ports and redirects
 only the console's traffic from Protect's fixed ports to them, so it doesn't
@@ -188,7 +187,7 @@ Examples are in `deploy/container/`.
 cd deploy/container
 cp superbridge.env.example superbridge.env   # set CONSOLE_IP and the SSH login
 $EDITOR compose.macvlan.yml                  # parent, subnet, IP, MAC
-docker compose -f compose.macvlan.yml up -d --build
+docker compose -f compose.macvlan.yml up -d
 docker compose -f compose.macvlan.yml logs -f
 ```
 
@@ -196,6 +195,11 @@ On first start the container SSHes into the console once to copy Protect's
 JS (nothing from Ubiquiti is in the image), creates a new gateway identity and
 starts. It re-copies the JS on its own after a Protect update. Then adopt the
 gateway in Protect and open the admin UI at `http://<container IP>:8099`.
+
+The compose files run `ghcr.io/mpreissner/superbridge:latest` (amd64 and
+arm64). To update, `docker compose -f compose.macvlan.yml pull` and `up -d`
+again; pin a version tag instead of `latest` to update on your own schedule.
+To run a checkout's code, swap `image:` for the commented `build:` line.
 
 ### Networking
 
@@ -247,10 +251,9 @@ you prefer. Firewall rules needed:
 only. Back up `./data`: losing it means a new identity and adopting again.
 
 Synology Container Manager can't create a macvlan network in its UI, but a
-Project can: copy the source tree to a folder in the `docker` share, put
-`compose.macvlan.yml` and `superbridge.env` at its top with `build: .`, and
-create a Project from that folder. No SSH needed. Set `parent` to the NAS's
-LAN interface: `bond0` with bonded ports, `ovs_eth0` with Open vSwitch on,
+Project can: put `compose.macvlan.yml` and `superbridge.env` in a folder in
+the `docker` share and create a Project from that folder. No SSH needed. Set
+`parent` to the NAS's LAN interface: `bond0` with bonded ports, `ovs_eth0` with Open vSwitch on,
 otherwise `eth0`. Container Manager ships an older Docker (24) and Compose
 (2.20), so `compose.macvlan-ha-local.yml` doesn't work there. Shared folders
 on DSM default to open ACLs: restrict the project folder to administrators,

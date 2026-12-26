@@ -3,6 +3,8 @@ version: "0.5.4"
 slug: superbridge
 description: Virtual UniFi SuperLink gateway, sirens and chime for UniFi Protect
 url: https://github.com/mpreissner/superbridge
+# Prebuilt by .github/workflows/images.yml; the Supervisor pulls image:version.
+image: ghcr.io/mpreissner/superbridge-{arch}
 arch:
   - amd64
   - aarch64

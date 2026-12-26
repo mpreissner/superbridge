@@ -4,8 +4,9 @@
 # proxy on 443 or the UniFi Network application on 8080/10001 are common).
 services:
   superbridge:
-    build: ../..
-    image: superbridge:local
+    image: ghcr.io/mpreissner/superbridge:latest
+    # To run this checkout's code instead: comment out image, uncomment build.
+    # build: ../..
     container_name: superbridge
     restart: unless-stopped
     network_mode: host

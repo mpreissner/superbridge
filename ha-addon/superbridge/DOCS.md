@@ -5,19 +5,11 @@ sees your Home Assistant entities as SuperLink sensors, sirens and a chime.
 
 ## Install
 
-1. Assemble the add-on into `/addons` on the HA host. From the
-   **Terminal & SSH** add-on:
-
-   ```sh
-   git clone https://github.com/mpreissner/superbridge.git
-   superbridge/ha-addon/build.sh /addons/superbridge
-   ```
-
-   Or run `ha-addon/build.sh` on any machine with git and bash, and copy the
-   resulting `superbridge` folder into the `addons` share (Samba add-on).
-2. Settings → Add-ons → Add-on Store → ⋮ → **Check for updates**, then install
-   SuperBridge from *Local add-ons*. It is built on your HA machine, which
-   takes a few minutes.
+1. Settings → Add-ons → Add-on Store → ⋮ → **Repositories**, and add
+   `https://github.com/mpreissner/superbridge#main`. `#main` follows
+   releases; without it you get the development branch.
+2. Install **SuperBridge** from the store. It pulls a prebuilt image for
+   amd64 or aarch64.
 3. Fill in the options:
    - `console_ip`: the IP address of your Protect console.
    - `nvr_ssh_user` and `nvr_ssh_password`: SSH login for the console. On
@@ -33,15 +25,22 @@ URL or token to enter.
 
 ## Update
 
-Pull the new code and assemble it again, then check for updates in the
-add-on store and press **Update**:
+New releases show up in the add-on store; press **Update**. The gateway
+identity, mappings and state are kept.
+
+## Unreleased code
+
+To test code that isn't released yet, assemble a local add-on that builds on
+the HA machine (a few minutes). From the **Terminal & SSH** add-on:
 
 ```sh
-git -C superbridge pull
+git clone https://github.com/mpreissner/superbridge.git
 superbridge/ha-addon/build.sh /addons/superbridge
 ```
 
-The gateway identity, mappings and state are kept.
+Then ⋮ → **Check for updates** and install it from *Local add-ons*. It is a
+separate add-on with its own data and identity, and it uses the same ports, so
+remove the store add-on's devices from Protect and stop it first.
 
 ## Uninstall
 
