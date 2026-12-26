@@ -282,3 +282,9 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
 Never offer `unifiprotect` platform entities as sources, and disable Home
 Assistant's Protect-integration copy of each SuperBridge sensor.
+
+## License
+
+MIT; see [LICENSE](LICENSE). The license covers this repository's code only:
+the Protect code SuperBridge copies from your console at install time stays
+Ubiquiti's and is never redistributed.
