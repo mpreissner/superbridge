@@ -39,7 +39,9 @@ jobs:
       - name: No Ubiquiti files in the image
         run: |
           found=$(docker run --rm --entrypoint sh superbridge:ci -c \
-            'find /app /data /opt /etc/superbridge \( -name "mod*.js" -o -name service.js -o -name protect_js.json -o -name "*.pem" \) 2>/dev/null')
+            'for d in /app /data /opt /etc/superbridge; do [ -d "$d" ] || continue
+               find "$d" \( -name "mod*.js" -o -name service.js -o -name protect_js.json -o -name "*.pem" \)
+             done')
           if [ -n "$found" ]; then echo "Forbidden files in image:"; echo "$found"; exit 1; fi
           echo "clean"
 
