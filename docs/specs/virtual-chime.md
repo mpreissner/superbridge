@@ -264,7 +264,7 @@ The existing **Chime** template in admin_server becomes a real feature:
 
 - Add `deploy/superbridge-chime.service`, modeled on superbridge-https: logs to
   `/opt/superbridge/chime.log`, and the install.sh unit list includes it.
-- CT 135 only. CT 137 waits until you say it's baked.
+- Dev container only. The prod container waits until you say it's baked.
 
 ### Protect's copy in Home Assistant
 
@@ -286,17 +286,17 @@ handled once is never touched again, so re-enabling it by hand sticks.
 - **Fingerprint pinning.** The fingerprint is pinned on the token connect. If
   cert.pem is regenerated, the chime must be removed and adopted again in
   Protect.
-- **Adopt path guessed from code, not a capture.** The first CT 135 run logs
+- **Adopt path guessed from code, not a capture.** The first dev container run logs
   every request on :8080 and every UCP4 action, so a mismatch is visible
   straight away.
 - **Unknown-action replies.** Protect may send actions not listed above. We
   answer `{}`, errorCode 0, and log them. Anything that turns out to matter
   gets added.
 
-## Test plan (CT 135)
+## Test plan (dev container)
 
 1. With the service running, Protect → Devices shows an adoptable
-   "Smart PoE Chime". The CT 135 logs show the discovery replies.
+   "Smart PoE Chime". The dev container logs show the discovery replies.
 2. Adopt: the log shows `POST /api/adopt` with a token. The UCP4 connect is
    accepted. The chime shows Connected with firmware 1.7.18.
 3. After connect the log shows `stored ringtone 1 'Default'` through

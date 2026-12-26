@@ -217,7 +217,7 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
 - The firewall note in the deploy script lists TCP 8097 (siren audio) from HA's
   speakers.
 - `superbridge.env.example` notes that GATEWAY_IP is also used for siren audio.
-- VERSION 0.4.0. Deploy to CT 135 only. CT 137 waits until you say it's baked.
+- VERSION 0.4.0. Deploy to the dev container only. The prod container waits until you say it's baked.
 
 ## Test plan
 
@@ -228,7 +228,7 @@ HA `siren` entity and a strobe light. The device lives on the SuperLink side
   - The RTTTL parser handles Protect's default melody and the WAV duration is
     right.
   - Admin role form: multi save, require_any, in-use.
-- CT 135:
+- Dev container:
   - Publish a siren mapped to a speaker, then adopt it in Protect.
   - Run Test sound and check the speaker plays about 5 s at about
     max × Protect volume, and its volume is restored.

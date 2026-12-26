@@ -149,7 +149,7 @@ the same flow as the other st50h sensors.
 ## Version and rollout
 
 - Bump VERSION to 0.5.0, because this adds a new device type.
-- Deploy to the Proxmox host and have the user run the deploy script for CT 135. CT 137
+- Deploy to the Proxmox host and have the user run the deploy script for the dev container. The prod container
   gets nothing until the user says it's baked.
 
 ## Test plan
@@ -163,7 +163,7 @@ the same flow as the other st50h sensors.
   ignored. Re-enabling reports 0.
 - Startup with HA already on does not latch.
 
-**CT 135, Protect:**
+**Dev container, Protect:**
 - Adopt. The device shows as USL GlassBreak with schedule "When armed".
 - Arm, flip the HA entity on, and check for the glass break event,
   notification and arm-profile breach.

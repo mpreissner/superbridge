@@ -295,7 +295,7 @@ Where the build differs from the plan above, the build wins:
 - `install.sh --packages` in Debian 13 with `--network none` (clean failure naming the cause) and with network (installs, then "already installed").
 - Network hop with a stubbed `pct`: mirror check fails on the Protect net, `stop → set → start` onto the install net with the same hwaddr, check passes, and the final `net0` is restored byte-for-byte.
 - Fresh deploy on a real PVE 9 node (2026-12-25): built on a temporary install network, moved to a Protect VLAN without internet, adopted in Protect. HA on another VLAN needed the CT → HA firewall rule, as the closing notes say. Adopts with a single `DEVICE_ID`/`GUID` for every service.
-- Legacy upgrade of CT 135: identity migrated unchanged, Protect JS re-extracted (anchor path), missing `sshpass` installed, snapshot taken, every health check passed, leftovers removed.
+- Legacy upgrade of the dev container: identity migrated unchanged, Protect JS re-extracted (anchor path), missing `sshpass` installed, snapshot taken, every health check passed, leftovers removed.
 
 ### Not yet verified
 

@@ -60,7 +60,7 @@ Status: implemented on `feature/garage-cover-env-sensor` (2026-12-26)
 
 ## Rollout
 
-Dev on CT 135. Check: a garage cover Entry sensor follows the door
+Test on the dev container first. Check: a garage cover Entry sensor follows the door
 (including opening/closing), and a temperature-only Environmental sensor
 adopts, reports temperature, and keeps `lastSeen` advancing past one
-report interval. CT 137 only after the user calls it baked.
+report interval. The prod container only after the user calls it baked.
