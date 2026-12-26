@@ -39,11 +39,8 @@ the parts of Protect's code it needs from your console, since none of it ships
 here. All three give the gateway its own identity, so run only one per console.
 
 The add-on and Docker use prebuilt images from GitHub's container registry;
-the Proxmox LXC installs from a checkout:
-
-```sh
-git clone https://github.com/mpreissner/superbridge.git
-```
+the Proxmox LXC runs a deploy script from a release download (see
+[Deploy (Proxmox LXC)](#deploy-proxmox-lxc)).
 
 **Chime only:** untick *Enabled* on the admin SuperLink page and only the
 chime is offered to Protect. The gateway's services (`https`, `ws-listener`,
@@ -107,11 +104,19 @@ VLAN, the firewall must let the console reach the HA host on TCP 443, 8381,
 
 ## Deploy (Proxmox LXC)
 
-On a Proxmox VE node, as root, from a checkout of this repo:
+On a Proxmox VE node, as root, download the latest release and run the
+deploy script (Proxmox has no git, so this uses `curl` and `tar`):
 
 ```sh
+mkdir -p /root/superbridge && cd /root/superbridge
+tag=$(curl -fsSL https://api.github.com/repos/mpreissner/superbridge/releases/latest | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
+curl -fsSL "https://github.com/mpreissner/superbridge/archive/refs/tags/$tag.tar.gz" | tar xz --strip-components=1
 deploy/proxmox/superbridge-deploy.sh
 ```
+
+If you have git, `git clone -b main https://github.com/mpreissner/superbridge.git`
+works too. Later, run `/root/superbridge/deploy/proxmox/superbridge-deploy.sh`
+again to upgrade; it fetches newer releases itself (below).
 
 The script:
 
@@ -133,9 +138,11 @@ Upgrades snapshot the container first (or tar a backup when the storage can't
 snapshot), keep the identity, cert, HA link, sensor state and Protect JS, and
 offer a rollback if the health check fails.
 
-At start the script checks GitHub for a newer release. In a clean git
-checkout it offers to switch to the new release tag and restart itself; in a
-copied tree it only says a newer version exists. The upgrade list marks
+At start the script checks GitHub for a newer release and offers to fetch it
+and restart itself. A release download is replaced by the new release, and the
+old folder is kept next to it as `superbridge-<old version>-bak`; a clean git
+checkout switches to the new release tag. A checkout with local changes, or
+one on a node without git, only gets a notice. The upgrade list marks
 containers running an older version. Set `SB_SKIP_UPDATE_CHECK=1` to skip
 the check (for example on a node without internet).
 
