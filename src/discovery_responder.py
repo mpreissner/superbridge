@@ -24,6 +24,33 @@ FWVERSION = "LS.sav530q.v1.10.0.0.161ecd7.260305.0704"
 SYSID = 0xae90
 STATE_FILE = "/opt/superbridge/state.json"  # owned by ws_client.py
 
+# Virtual chime (chime.py): a second device on the same IP with its own MAC.
+# Protect resolves it from the PLATFORM TLV (an "UP Chime PoE" SKU), not sysid.
+CHIME_MAC = sb_config.chime_mac()
+CHIME_PLATFORM = "UP Chime PoE"
+CHIME_HOSTNAME = "SuperBridge Chime"
+CHIME_FWVERSION = "9.9.9"
+CHIME_STATE_FILE = "/opt/superbridge/chime_state.json"  # owned by chime.py
+CHIME_CONFIG_FILE = "/opt/superbridge/chime.json"
+CHIME_DEVICE_ID, _chime_guid = sb_config.chime_identity()
+CHIME_GUID = bytes.fromhex(_chime_guid.replace("-", "")[:32])
+
+
+def _read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def chime_enabled():
+    return bool(_read_json(CHIME_CONFIG_FILE).get("enabled"))
+
+
+def chime_adopted():
+    return bool(_read_json(CHIME_STATE_FILE).get("adopted"))
+
 
 def is_adopted():
     # Read on every reply so the advertised flag always tracks the real
@@ -64,6 +91,30 @@ def parse_query(wire, mac):
     return None
 
 
+def build_chime_response(command):
+    adopted = chime_adopted()
+    macb = mac_bytes(CHIME_MAC)
+    addr = ipaddress.IPv4Address(ADVERTISE_IP).packed
+    uptime = int(time.time() - _START)
+    fields = [
+        (0x02, macb + addr),  # IPINFO
+        (0x2F, macb + addr),  # PRIMARY_ADDRESS
+        (0x01, macb),
+        (0x0A, struct.pack(">I", uptime)),
+        (0x0B, CHIME_HOSTNAME.encode()),
+        (0x0C, CHIME_PLATFORM.encode()),  # PLATFORM -> chime SKU
+        (0x14, CHIME_PLATFORM.encode()),  # MODEL
+        (0x17, struct.pack(">I", int(not adopted))),
+        (0x03, CHIME_FWVERSION.encode()),
+        (0x20, CHIME_DEVICE_ID.encode()),
+    ]
+    if adopted:
+        fields.append((0x26, CONTROLLER_ID))
+    fields.append((0x2B, CHIME_GUID))
+    payload = b"".join(_TLV.pack(k, len(v)) + v for k, v in fields)
+    return _HEADER.pack(1, command, len(payload)) + payload
+
+
 def build_response(command):
     adopted = is_adopted()
     macb = mac_bytes(MAC)
@@ -97,13 +148,22 @@ def main():
     print(f"listening on 0.0.0.0:{PORT}", flush=True)
     while True:
         data, addr = sock.recvfrom(2048)
+        replies = []
         cmd = parse_query(data, MAC)
-        if cmd is None:
+        if cmd is not None:
+            replies.append(("gateway", build_response(cmd)))
+        if chime_enabled():
+            ccmd = parse_query(data, CHIME_MAC)
+            # A targeted query (cmd 4) names exactly one MAC; a broadcast
+            # (cmd 0) gets both replies.
+            if ccmd is not None:
+                replies.append(("chime", build_chime_response(ccmd)))
+        if not replies:
             print(f"ignored {len(data)}B from {addr}: {data.hex()}", flush=True)
             continue
-        reply = build_response(cmd)
-        sock.sendto(reply, addr)
-        print(f"replied cmd={cmd} to {addr} ({len(reply)}B)", flush=True)
+        for who, reply in replies:
+            sock.sendto(reply, addr)
+            print(f"replied {who} cmd={reply[1]} to {addr} ({len(reply)}B)", flush=True)
 
 
 if __name__ == "__main__":
