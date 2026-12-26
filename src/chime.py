@@ -424,6 +424,8 @@ _update_lock = threading.Lock()
 
 def _download_md5(uri, timeout):
     """md5 of the image at uri (Protect's /internal/update), not kept on disk."""
+    if urllib.parse.urlparse(uri).scheme not in ("http", "https"):
+        raise ValueError(f"refusing firmware URI scheme: {uri[:40]}")
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE

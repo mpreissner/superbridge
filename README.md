@@ -251,6 +251,20 @@ on DSM default to open ACLs: restrict the project folder to administrators,
 since `superbridge.env` and `data/` hold the console password and HA token.
 Docker Desktop on Mac or Windows isn't supported.
 
+## Security
+
+The admin UI on 8099 has no login of its own. Anyone who can reach it can
+change device mappings and the HA connection, so allow 8099 only from the
+machines you manage it from (a firewall rule, or `ADMIN_ALLOW=ip1,ip2` in
+`superbridge.env`). The add-on is reached only through the HA sidebar, behind
+HA's login. The saved HA token is never sent back to the browser, and
+cross-site form posts are refused.
+
+Use a dedicated HA user for the token if you can. Raw protocol frames carry
+pairing secrets and are logged only with `SUPERBRIDGE_DEBUG=1`.
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+
 ## Not yet
 
 - Glass break "When armed" against an armed Protect alarm system (untested).
