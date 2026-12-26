@@ -605,7 +605,7 @@ HA_FORM_HTML = """<form method="post" action="/ha/config">
   <p>Home Assistant base URL<br>
   <input type="text" name="base_url" value="{base_url}" placeholder="http://homeassistant.local:8123"></p>
   <p>Long-lived access token<br>
-  <input type="password" name="token" value="{token}"></p>
+  <input type="password" name="token" value="" autocomplete="off" placeholder="{token_hint}"></p>
   <button class="btn" type="submit">Save &amp; Test</button>
 </form>"""
 
@@ -1025,13 +1025,32 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send("Not found", 404)
 
+    def cross_site(self):
+        """True for a browser POST that another site's page sent here (CSRF).
+
+        Browsers send Origin on form and fetch POSTs. Off in the HA add-on:
+        there only the ingress proxy reaches us (ADMIN_ALLOW), HA has already
+        checked the session, and Origin is HA's host, not ours."""
+        if ha_managed() and ALLOW:
+            return False
+        origin = self.headers.get("Origin") or self.headers.get("Referer")
+        if not origin:
+            return False  # not a browser: curl and friends
+        return urllib.parse.urlparse(origin).netloc.lower() != (self.headers.get("Host") or "").lower()
+
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
+        if self.cross_site():
+            self.send_error(403, "Cross-site request refused")
+            return
         form = self._read_form()
         if parsed.path == "/ha/config" and ha_managed():
             self.redirect("/")  # the add-on's connection belongs to the Supervisor
         elif parsed.path == "/ha/config":
-            save_ha_config({"base_url": form.get("base_url", "").strip(), "token": form.get("token", "").strip()})
+            # The saved token is never sent back to the browser, so a blank
+            # field means "keep the one we have".
+            token = form.get("token", "").strip() or load_ha_config().get("token", "")
+            save_ha_config({"base_url": form.get("base_url", "").strip(), "token": token})
             self.redirect("/")
         elif parsed.path == "/devices/create_full":
             self.api_create_full(form)
@@ -1155,7 +1174,7 @@ class Handler(BaseHTTPRequestHandler):
 <h2>Connection</h2>
 {status_html}
 {MANAGED_HA_HTML if managed else HA_FORM_HTML.format(base_url=html.escape(cfg.get('base_url', '')),
-                                                  token=html.escape(cfg.get('token', '')))}
+                                                  token_hint="saved; leave blank to keep" if cfg.get('token') else "")}
 <p><a href="/devices">&rarr; Create SuperLink devices</a> once connected.</p>
 """ + PAGE_FOOT
         self._send(body)
